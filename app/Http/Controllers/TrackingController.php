@@ -138,8 +138,8 @@ class TrackingController extends Controller
                 $offsetSec = $anchorClientTs - $pointsToProcess[$i]['client_ts'];
                 if ($offsetSec < 0) {
                     $offsetSec = 0;
-                } elseif ($offsetSec > 45) {
-                    $offsetSec = 45;
+                } elseif ($offsetSec > 600) {
+                    $offsetSec = 600;
                 }
                 $ptTs = $nowUnix - (int)round($offsetSec);
             }
