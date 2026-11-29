@@ -248,24 +248,40 @@ class TrackingController extends Controller
                         $pt['latitude'],
                         $pt['longitude']
                     );
-                    // الحركة من 2.5 متر إلى 1.5 كم تُحتسب وتُحدث نقطة الارتكاز لتفادي تضخم المسافة عند السكون
-                    if ($dist >= 0.0025 && $dist <= 1.5) {
+                    $prevCoordUnix = isset($lastCoordinate['unix']) ? (float)$lastCoordinate['unix'] : null;
+                    $currPtUnix = isset($pt['recorded_at']) && $pt['recorded_at'] instanceof \Carbon\Carbon
+                        ? (float)$pt['recorded_at']->getTimestamp()
+                        : (float)$now->getTimestamp();
+                    $dtStepSec = ($prevCoordUnix !== null && $currPtUnix > $prevCoordUnix)
+                        ? max(0.5, $currPtUnix - $prevCoordUnix)
+                        : 1.0;
+                    $maxValidDistKm = max(1.5, min(15.0, ($dtStepSec * 32.0) / 1000.0));
+                    $impliedStepMps = ($dist * 1000.0) / $dtStepSec;
+
+                    // الحركة الحقيقية تُحتسب وتُحدث نقطة الارتكاز مع السماح بمسافات الفجوات الطبيعية بالسرعات المنطقية (<= 32 م/ث)
+                    if ($dist >= 0.0015 && $dist <= $maxValidDistKm && ($dist <= 0.25 || $impliedStepMps <= 32.0)) {
                         $distanceIncrement += $dist;
                         $lastCoordinate = [
                             'latitude' => $pt['latitude'],
                             'longitude' => $pt['longitude'],
+                            'unix' => $currPtUnix,
                         ];
-                    } elseif ($dist > 1.5) {
-                        // قفزة GPS شاذة: نحدث نقطة الارتكاز دون إضافة مسافة وهمية
+                    } elseif ($dist > $maxValidDistKm || ($dist > 0.25 && $impliedStepMps > 32.0)) {
+                        // قفزة GPS شاذة غير منطقية فيزيائياً: نحدث نقطة الارتكاز دون إضافة مسافة وهمية
                         $lastCoordinate = [
                             'latitude' => $pt['latitude'],
                             'longitude' => $pt['longitude'],
+                            'unix' => $currPtUnix,
                         ];
                     }
                 } else {
+                    $currPtUnix = isset($pt['recorded_at']) && $pt['recorded_at'] instanceof \Carbon\Carbon
+                        ? (float)$pt['recorded_at']->getTimestamp()
+                        : (float)$now->getTimestamp();
                     $lastCoordinate = [
                         'latitude' => $pt['latitude'],
                         'longitude' => $pt['longitude'],
+                        'unix' => $currPtUnix,
                     ];
                 }
             }
@@ -285,16 +301,24 @@ class TrackingController extends Controller
 
             $currentCount = ($session->logs_count ?? 0) + count($createdLogs);
 
-            $cachedExactDist = Cache::get($cacheDistKey);
-            $existingExactDist = max(
-                $cachedExactDist !== null ? (float)$cachedExactDist : 0.0,
-                (float)($session->round_distance_km ?? 0.0)
-            );
+            $cacheRouteDistKey = 'session_route_dist_' . $sessionId;
+            $cachedRouteDist = (float)(Cache::get($cacheRouteDistKey) ?? 0.0) + $distanceIncrement;
+            Cache::put($cacheRouteDistKey, $cachedRouteDist, 86400);
 
-            // اعتماد المسافة الدقيقة الصادرة من جهاز العامل مع ضمان عدم تراجعها أبداً عند تأخر الطلبات
+            $cachedExactDist = Cache::get($cacheDistKey);
+            $dbDist = (float)($session->round_distance_km ?? 0.0);
+            // تفادي تضخم المسافة بـ 0.005 كم عند تقريب عمود round_distance_km لمنزلتين عشريتين في قاعدة البيانات
+            $existingExactDist = $cachedExactDist !== null
+                ? ((((float)$cachedExactDist + 0.006) >= $dbDist) ? (float)$cachedExactDist : $dbDist)
+                : $dbDist;
+
+            // اعتماد المسافة الدقيقة الصادرة من جهاز العامل مع حماية المسار الفعلي في حال تأخر التحديث من نسخة قديمة
             if (isset($validated['distance_km']) && is_numeric($validated['distance_km'])) {
                 $clientDist = max(0.0, (float)$validated['distance_km']);
                 $exactDistance = max($existingExactDist, $clientDist);
+                if ($cachedRouteDist > ($exactDistance * 1.25) && ($cachedRouteDist - $exactDistance) > 0.08) {
+                    $exactDistance = $cachedRouteDist;
+                }
             } else {
                 $exactDistance = $existingExactDist + $distanceIncrement;
             }
@@ -352,6 +376,9 @@ class TrackingController extends Controller
             ];
 
             $session->update($updateData);
+            if (!$session->wasChanged()) {
+                $session->touch();
+            }
             $session->refresh();
 
             if ($session->camel_worker_id && $preservedStatus === 'working') {

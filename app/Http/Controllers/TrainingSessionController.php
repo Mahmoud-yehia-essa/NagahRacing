@@ -851,6 +851,7 @@ class TrainingSessionController extends Controller
         \Illuminate\Support\Facades\Cache::forget("session_last_coordinate_{$id}");
         \Illuminate\Support\Facades\Cache::forget("session_last_coord_{$id}");
         \Illuminate\Support\Facades\Cache::forget("session_exact_dist_{$id}");
+        \Illuminate\Support\Facades\Cache::forget("session_route_dist_{$id}");
         
         // Reset metrics
         $session->update([
@@ -1221,6 +1222,11 @@ class TrainingSessionController extends Controller
             $session->is_weak_connection = $isWeakConnection;
 
             $liveRoundTime = $this->resolveLiveRoundTime($session);
+            $cachedExactDist = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $session->id);
+            $dbDist = (float)($session->round_distance_km ?? 0);
+            $resolvedDist = $cachedExactDist !== null
+                ? ((((float)$cachedExactDist + 0.006) >= $dbDist) ? (float)$cachedExactDist : $dbDist)
+                : $dbDist;
 
             $activeSessionsData[] = [
                 'id' => $session->id,
@@ -1231,7 +1237,8 @@ class TrainingSessionController extends Controller
                 'round_status' => $session->round_status,
                 'speed' => $session->speed,
                 'average_speed' => $session->average_speed,
-                'round_distance_km' => $session->round_distance_km,
+                'round_distance_km' => number_format($resolvedDist, 2, '.', ''),
+                'exact_distance_km' => round($resolvedDist, 4),
                 'round_time' => $liveRoundTime, // Live synchronized round time
                 'performance' => $session->performance,
                 'session_ended_at' => $session->session_ended_at,
@@ -1447,7 +1454,15 @@ class TrainingSessionController extends Controller
             }
         }
 
+        $cachedExactDist = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $session->id);
+        $dbDist = (float)($session->round_distance_km ?? 0);
+        $resolvedDist = $cachedExactDist !== null
+            ? ((((float)$cachedExactDist + 0.006) >= $dbDist) ? (float)$cachedExactDist : $dbDist)
+            : $dbDist;
+
         $sessionPayload = $session->toArray();
+        $sessionPayload['round_distance_km'] = number_format($resolvedDist, 2, '.', '');
+        $sessionPayload['exact_distance_km'] = round($resolvedDist, 4);
         $sessionPayload['speed_logs'] = $formattedLogs;
 
         return response()->json([
@@ -1459,10 +1474,31 @@ class TrainingSessionController extends Controller
     }
 
     /**
+     * Normalize raw DB datetime string into unambiguous UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)
+     * so HTTP-polled rows and Eloquent WebSocket models always sort identically in every timezone!
+     */
+    private function normalizeDbTimestampIsoUtc(?string $raw, bool $isAppUtc): ?string
+    {
+        if (empty($raw)) {
+            return null;
+        }
+        $trimmed = trim($raw);
+        if (str_ends_with($trimmed, 'Z') || str_ends_with($trimmed, 'z') || preg_match('/[+-]\d{2}:?\d{2}$/', $trimmed)) {
+            return $trimmed;
+        }
+        if ($isAppUtc && strlen($trimmed) === 19 && $trimmed[10] === ' ') {
+            return substr($trimmed, 0, 10) . 'T' . substr($trimmed, 11, 8) . 'Z';
+        }
+        $ts = strtotime($trimmed);
+        return $ts !== false ? gmdate('Y-m-d\TH:i:s\Z', $ts) : $trimmed;
+    }
+
+    /**
      * Format lean DB rows into JSON-ready arrays matching SessionSpeedLog schema.
      */
     private function formatLeanSpeedLogs(array $rows, bool $lightweight): array
     {
+        $isAppUtc = strtoupper((string)config('app.timezone', 'UTC')) === 'UTC';
         $out = [];
         foreach ($rows as $r) {
             $lat = isset($r->latitude) ? (float)$r->latitude : 0.0;
@@ -1476,11 +1512,11 @@ class TrainingSessionController extends Controller
                 'speed' => isset($r->speed) ? (float)$r->speed : 0.0,
                 'latitude' => $lat,
                 'longitude' => $lng,
-                'created_at' => $r->created_at ? (string)$r->created_at : null,
+                'created_at' => $this->normalizeDbTimestampIsoUtc($r->created_at ? (string)$r->created_at : null, $isAppUtc),
             ];
             if (!$lightweight) {
                 $item['location_name'] = $r->location_name ?? null;
-                $item['updated_at'] = isset($r->updated_at) && $r->updated_at ? (string)$r->updated_at : null;
+                $item['updated_at'] = $this->normalizeDbTimestampIsoUtc(isset($r->updated_at) && $r->updated_at ? (string)$r->updated_at : null, $isAppUtc);
             }
             $out[] = $item;
         }
@@ -1496,6 +1532,8 @@ class TrainingSessionController extends Controller
         if (empty($rows)) {
             return [];
         }
+
+        $isAppUtc = strtoupper((string)config('app.timezone', 'UTC')) === 'UTC';
 
         // 1. Extract valid coordinates & timestamps
         $items = [];
@@ -1519,11 +1557,11 @@ class TrainingSessionController extends Controller
                 'speed' => isset($r->speed) ? (float)$r->speed : 0.0,
                 'latitude' => $lat,
                 'longitude' => $lng,
-                'created_at' => $r->created_at ? (string)$r->created_at : null,
+                'created_at' => $this->normalizeDbTimestampIsoUtc($r->created_at ? (string)$r->created_at : null, $isAppUtc),
             ];
             if (!$lightweight) {
                 $entry['location_name'] = $r->location_name ?? null;
-                $entry['updated_at'] = isset($r->updated_at) && $r->updated_at ? (string)$r->updated_at : null;
+                $entry['updated_at'] = $this->normalizeDbTimestampIsoUtc(isset($r->updated_at) && $r->updated_at ? (string)$r->updated_at : null, $isAppUtc);
             }
             $items[] = $entry;
         }
@@ -1848,12 +1886,14 @@ class TrainingSessionController extends Controller
 
         // Initialize exact distance cache & seed initial coordinate log so start-to-first-move distance is never lost
         \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, 0.0, 86400);
+        \Illuminate\Support\Facades\Cache::put('session_route_dist_' . $session->id, 0.0, 86400);
         if ($hasInitialCoords) {
             $initLat = (float)$request->latitude;
             $initLng = (float)$request->longitude;
             \Illuminate\Support\Facades\Cache::put('session_last_coord_' . $session->id, [
                 'latitude' => $initLat,
                 'longitude' => $initLng,
+                'unix' => (float)now()->getTimestamp(),
             ], 86400);
             \App\Models\SessionSpeedLog::create([
                 'training_session_id' => $session->id,
@@ -2315,16 +2355,17 @@ class TrainingSessionController extends Controller
             ->get(['id', 'latitude', 'longitude', 'created_at']);
 
         $prevMaxId = (int)($existingLogs->max('id') ?? 0);
-        $coordBucketBySec = [];
+        $existingBucketBySec = [];
         foreach ($existingLogs as $ex) {
             if (!$ex->created_at) {
                 continue;
             }
             $exTs = \Carbon\Carbon::parse($ex->created_at)->timestamp;
-            $coordBucketBySec[$exTs][] = [(float)$ex->latitude, (float)$ex->longitude];
+            $existingBucketBySec[$exTs][] = [(float)$ex->latitude, (float)$ex->longitude];
         }
 
         $logsToInsert = [];
+        $intraBatchBucketBySec = [];
         $lastAcceptedLat = null;
         $lastAcceptedLng = null;
         $normCount = count($normalized);
@@ -2335,15 +2376,30 @@ class TrainingSessionController extends Controller
             $isLastItem = ($nIdx === $normCount - 1);
             $isDuplicate = false;
 
-            // Widen time window to +-20s so phone-vs-server clock skew never duplicates online points!
+            // 1. Check +-20s ONLY against already-saved DB points (handles phone-vs-server clock skew)
             for ($t = $ts - 20; $t <= $ts + 20; $t++) {
-                if (empty($coordBucketBySec[$t])) {
+                if (empty($existingBucketBySec[$t])) {
                     continue;
                 }
-                foreach ($coordBucketBySec[$t] as [$exLat, $exLng]) {
+                foreach ($existingBucketBySec[$t] as [$exLat, $exLng]) {
                     if (abs($lat - $exLat) < 0.000018 && abs($lng - $exLng) < 0.000018) {
                         $isDuplicate = true;
                         break 2;
+                    }
+                }
+            }
+
+            // 2. Check +-1s ONLY within the same offline batch so U-turns & camel rings within 5-20s keep 100% of return-leg points!
+            if (!$isDuplicate) {
+                for ($t = $ts - 1; $t <= $ts + 1; $t++) {
+                    if (empty($intraBatchBucketBySec[$t])) {
+                        continue;
+                    }
+                    foreach ($intraBatchBucketBySec[$t] as [$inLat, $inLng]) {
+                        if (abs($lat - $inLat) < 0.000012 && abs($lng - $inLng) < 0.000012) {
+                            $isDuplicate = true;
+                            break 2;
+                        }
                     }
                 }
             }
@@ -2359,7 +2415,7 @@ class TrainingSessionController extends Controller
                 }
             }
 
-            $coordBucketBySec[$ts][] = [$lat, $lng];
+            $intraBatchBucketBySec[$ts][] = [$lat, $lng];
             $lastAcceptedLat = $lat;
             $lastAcceptedLng = $lng;
             $logsToInsert[] = [
@@ -2946,14 +3002,30 @@ class TrainingSessionController extends Controller
         $insertRes = $this->prepareAndInsertUniqueSpeedLogs($session, $rawLogs);
 
         // Update worker online status
+        \Illuminate\Support\Facades\Cache::forget("worker_explicit_leave_{$worker->id}");
+        \Illuminate\Support\Facades\Cache::forget("worker_closed_notif_sent_{$session->id}");
+        $wasWorkerOffline = (!$worker->is_online || $worker->online_status === 'offline');
         $worker->is_online = 1;
         $worker->online_status = 'online';
         $worker->last_activity_at = now();
         $worker->save();
+        $session->setRelation('worker', $worker);
+        if ($wasWorkerOffline) {
+            try {
+                broadcast(new \App\Events\WorkerStatusUpdated($worker));
+            } catch (\Exception $e) {}
+        }
 
-        // Sync exact distance & last coordinate cache when promoting/recovering session to online
+        // Sync exact 4-decimal distance & last coordinate cache when promoting/recovering session to online
         if ($request->filled('round_distance_km')) {
-            \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, (float)$session->round_distance_km, 86400);
+            $cachedPrevExact = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $session->id);
+            $resolvedExactDist = max(
+                $cachedPrevExact !== null ? (float)$cachedPrevExact : 0.0,
+                (float)$request->round_distance_km,
+                (float)($session->round_distance_km ?? 0.0) - 0.006
+            );
+            \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, $resolvedExactDist, 86400);
+            \Illuminate\Support\Facades\Cache::put('session_route_dist_' . $session->id, $resolvedExactDist, 86400);
         }
         $latestLog = \App\Models\SessionSpeedLog::where('training_session_id', $session->id)->orderBy('id', 'desc')->first();
         $cacheLat = $request->filled('latitude') ? (float)$request->latitude : ($latestLog ? (float)$latestLog->latitude : null);
@@ -2962,6 +3034,7 @@ class TrainingSessionController extends Controller
             \Illuminate\Support\Facades\Cache::put('session_last_coord_' . $session->id, [
                 'latitude' => $cacheLat,
                 'longitude' => $cacheLng,
+                'unix' => (float)now()->getTimestamp(),
             ], 86400);
         }
 
@@ -3069,6 +3142,20 @@ class TrainingSessionController extends Controller
             $updateData['round_time'] = $incomingTime;
         }
 
+        $incomingDistRaw = $request->filled('round_distance_km')
+            ? $request->round_distance_km
+            : ($request->filled('distance_km') ? $request->distance_km : null);
+        if ($incomingDistRaw !== null && is_numeric($incomingDistRaw)) {
+            $cachedDist = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $session->id);
+            $dbDist = (float)($session->round_distance_km ?? 0.0);
+            $existingExact = $cachedDist !== null
+                ? ((((float)$cachedDist + 0.006) >= $dbDist) ? (float)$cachedDist : $dbDist)
+                : $dbDist;
+            $resolvedExact = max($existingExact, max(0.0, (float)$incomingDistRaw));
+            \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, $resolvedExact, 86400);
+            $updateData['round_distance_km'] = round($resolvedExact, 2);
+        }
+
         if ($newStatus === 'stop' || $newStatus === 'end') {
             $updateData['speed'] = 0.00;
         }
@@ -3076,11 +3163,33 @@ class TrainingSessionController extends Controller
             $updateData['session_ended_at'] = now();
         }
         
+        if ($newStatus === 'working') {
+            // Re-anchor coordinate cache on resume so movement while paused/closed never adds a false straight-line jump
+            \Illuminate\Support\Facades\Cache::forget('session_last_coord_' . $session->id);
+        }
+
         $session->update($updateData);
         $session->refresh();
 
-        // Load worker relation for owner channel
-        $session->load('worker');
+        // Update worker online status BEFORE broadcasting LocationUpdated so Owner map clears "App Closed" badge in 0ms
+        if ($newStatus === 'working') {
+            \Illuminate\Support\Facades\Cache::forget("worker_closed_notif_sent_{$session->id}");
+            $session->load('worker');
+            if ($session->worker) {
+                \Illuminate\Support\Facades\Cache::forget("worker_explicit_leave_{$session->worker->id}");
+                $session->worker->update([
+                    'is_online' => 1,
+                    'online_status' => 'online',
+                    'last_activity_at' => now(),
+                ]);
+                try {
+                    broadcast(new \App\Events\WorkerStatusUpdated($session->worker));
+                } catch (\Exception $e) {}
+            }
+        } else {
+            // Load worker relation for owner channel
+            $session->load('worker');
+        }
 
         // Broadcast status change or location update if logs exist
         try {
@@ -3093,17 +3202,6 @@ class TrainingSessionController extends Controller
         // Broadcast TrainingSessionCreated or TrainingSessionEnded to owner if applicable
         try {
             if ($newStatus === 'working') {
-                \Illuminate\Support\Facades\Cache::forget("worker_closed_notif_sent_{$session->id}");
-                if ($session->worker) {
-                    $session->worker->update([
-                        'is_online' => 1,
-                        'online_status' => 'online',
-                        'last_activity_at' => now(),
-                    ]);
-                    try {
-                        broadcast(new \App\Events\WorkerStatusUpdated($session->worker));
-                    } catch (\Exception $e) {}
-                }
                 if ($oldStatus === 'stop') {
                     broadcast(new \App\Events\TrainingSessionCreated($session));
                 }
@@ -3151,14 +3249,26 @@ class TrainingSessionController extends Controller
         if ($session) {
             $updateData = [
                 'round_status' => 'stop',
+                'speed' => 0.00,
             ];
             if ($request->filled('elapsed_time') && $request->input('elapsed_time') !== '00:00:00') {
-                $updateData['round_time'] = $request->input('elapsed_time');
+                $incomingClosedTime = (string)$request->input('elapsed_time');
+                if ($this->parseDurationSec($incomingClosedTime) >= $this->parseDurationSec($session->round_time)) {
+                    $updateData['round_time'] = $incomingClosedTime;
+                }
             }
-            if ($request->filled('distance_km')) {
-                $updateData['round_distance_km'] = (double)$request->input('distance_km');
+            if ($request->filled('distance_km') && is_numeric($request->input('distance_km'))) {
+                $cachedDist = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $session->id);
+                $dbDist = (float)($session->round_distance_km ?? 0.0);
+                $existingExact = $cachedDist !== null
+                    ? ((((float)$cachedDist + 0.006) >= $dbDist) ? (float)$cachedDist : $dbDist)
+                    : $dbDist;
+                $resolvedClosedDist = max($existingExact, max(0.0, (float)$request->input('distance_km')));
+                \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, $resolvedClosedDist, 86400);
+                $updateData['round_distance_km'] = round($resolvedClosedDist, 2);
             }
             $session->update($updateData);
+            $session->refresh();
 
             // Log final location coordinate if provided
             if ($request->filled('latitude') && $request->filled('longitude')) {

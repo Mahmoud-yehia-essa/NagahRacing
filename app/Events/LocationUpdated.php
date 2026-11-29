@@ -44,6 +44,12 @@ class LocationUpdated implements ShouldBroadcastNow
                 'exact_distance_km' => round($distVal, 4),
                 'round_time' => $resolvedSession->round_time ?? '00:00:00',
                 'round_status' => $resolvedSession->round_status,
+                'worker_online_status' => ($resolvedSession->relationLoaded('worker') && $resolvedSession->worker)
+                    ? ($resolvedSession->worker->online_status ?? ($resolvedSession->worker->is_online ? 'online' : 'offline'))
+                    : null,
+                'worker_is_online' => ($resolvedSession->relationLoaded('worker') && $resolvedSession->worker)
+                    ? (bool)$resolvedSession->worker->is_online
+                    : null,
             ];
         } elseif ($log) {
             $this->sessionId = $log->training_session_id;
