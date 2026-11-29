@@ -33,13 +33,14 @@ use TaylanUnutmaz\AgoraTokenBuilder\RtcTokenBuilder;
 Route::post('/send-call-signal', function (Request $request) {
     $token = null;
     $type = $request->type ?? 'incoming';
+    $channelName = (string)($request->channel_name ?? '');
+    $receiverRole = $request->input('receiver_role'); // 'worker' | 'owner' | null
 
-    if ($type === 'incoming') {
+    if ($type === 'incoming' && $channelName !== '') {
         $appId = env('AGORA_APP_ID', 'ef9e5a926d004b088553a928bd9101fa');
         $appCertificate = env('AGORA_APP_CERTIFICATE');
 
         if (!empty($appId) && !empty($appCertificate)) {
-            $channelName = $request->channel_name;
             $uid = 0;
             $role = RtcTokenBuilder::RolePublisher;
 
@@ -56,50 +57,84 @@ Route::post('/send-call-signal', function (Request $request) {
                 $privilegeExpiredTs
             );
         }
+
+        \Illuminate\Support\Facades\Cache::put("call_state_{$channelName}", [
+            'status'      => 'ringing',
+            'channel'     => $channelName,
+            'caller_id'   => $request->caller_id,
+            'receiver_id' => $request->receiver_id,
+            'started_at'  => now()->getTimestamp(),
+        ], 90);
+    } elseif ($channelName !== '' && $type === 'accept') {
+        $prev = \Illuminate\Support\Facades\Cache::get("call_state_{$channelName}", []);
+        \Illuminate\Support\Facades\Cache::put("call_state_{$channelName}", array_merge($prev, [
+            'status'      => 'accepted',
+            'accepted_at' => now()->getTimestamp(),
+        ]), 3600);
+    } elseif ($channelName !== '' && in_array($type, ['hangup', 'reject'], true)) {
+        $prev = \Illuminate\Support\Facades\Cache::get("call_state_{$channelName}", []);
+        \Illuminate\Support\Facades\Cache::put("call_state_{$channelName}", array_merge($prev, [
+            'status'   => $type,
+            'ended_at' => now()->getTimestamp(),
+        ]), 300);
     }
 
     // إرسال الإشارة عبر الويب سوكيت للمستقبل فوراً
-    broadcast(new CallSignalEvent(
-        $request->channel_name, // اسم الغرفة المولّد تلقائياً
-        $request->caller_name,   // اسم الشخص المتصل
-        $request->receiver_id,   // ID المستخدم المستقبِل
-        $type,
-        $request->caller_id,     // ID المتصل
-        $token,                  // التوكن
-        $request->caller_photo   // صورة المتصل
-    ));
+    try {
+        broadcast(new CallSignalEvent(
+            $channelName,            // اسم الغرفة المولّد تلقائياً
+            $request->caller_name,   // اسم الشخص المتصل
+            $request->receiver_id,   // ID المستخدم المستقبِل
+            $type,
+            $request->caller_id,     // ID المتصل
+            $token,                  // التوكن
+            $request->caller_photo,  // صورة المتصل
+            $receiverRole            // دور المستقبل لمنع تداخل معرفات الملاك والعمال
+        ));
+    } catch (\Exception $e) {
+        \Illuminate\Support\Facades\Log::warning("send-call-signal WebSocket broadcast failed: " . $e->getMessage());
+    }
 
     // إرسال إشعار FCM للمستقبل ليعمل حتى والتطبيق مغلق أو في الخلفية
-    if (!empty($request->receiver_id)) {
+    if (!empty($request->receiver_id) && in_array($type, ['incoming', 'hangup', 'reject'], true)) {
         try {
             $receiverToken = null;
-            $worker = \App\Models\CamelWorker::find($request->receiver_id);
-            if ($worker && !empty($worker->token)) {
-                $receiverToken = $worker->token;
-            } else {
+            if ($receiverRole === 'worker') {
+                $worker = \App\Models\CamelWorker::find($request->receiver_id);
+                $receiverToken = $worker ? ($worker->token ?: null) : null;
+            } elseif ($receiverRole === 'owner') {
                 $user = \App\Models\User::find($request->receiver_id);
-                if ($user && !empty($user->token)) {
-                    $receiverToken = $user->token;
+                $receiverToken = $user ? ($user->token ?: ($user->firebase_token ?? null)) : null;
+            } else {
+                // Legacy fallback: incoming calls target workers; hangup/reject checks worker first if incoming
+                $worker = \App\Models\CamelWorker::find($request->receiver_id);
+                if ($worker && !empty($worker->token)) {
+                    $receiverToken = $worker->token;
+                } else {
+                    $user = \App\Models\User::find($request->receiver_id);
+                    if ($user && !empty($user->token)) {
+                        $receiverToken = $user->token;
+                    }
                 }
             }
 
-            \Illuminate\Support\Facades\Log::info("send-call-signal: receiver_id={$request->receiver_id}, found_token=" . (!empty($receiverToken) ? substr($receiverToken, 0, 15) . "..." : "NONE"));
+            \Illuminate\Support\Facades\Log::info("send-call-signal: type={$type}, role={$receiverRole}, receiver_id={$request->receiver_id}, found_token=" . (!empty($receiverToken) ? substr($receiverToken, 0, 15) . "..." : "NONE"));
             if (!empty($receiverToken)) {
                 $fcm = new \App\Services\FirebaseNotificationService();
                 if ($type === 'incoming') {
                     $pushResult = $fcm->sendCallNotification(
                         $receiverToken,
                         $request->caller_name,
-                        $request->channel_name,
+                        $channelName,
                         $token,
                         $request->caller_id,
                         $request->caller_photo
                     );
                     \Illuminate\Support\Facades\Log::info("send-call-signal: FCM call push result: " . json_encode($pushResult));
-                } elseif ($type === 'hangup') {
+                } elseif (in_array($type, ['hangup', 'reject'], true)) {
                     $fcm->sendCallCancelNotification(
                         $receiverToken,
-                        $request->channel_name
+                        $channelName
                     );
                 }
             } else {
@@ -113,6 +148,30 @@ Route::post('/send-call-signal', function (Request $request) {
     return response()->json([
         'success' => true,
         'token' => $token,
+    ]);
+});
+
+Route::get('/call-status', function (Request $request) {
+    $channelName = (string)($request->query('channel_name') ?? '');
+    if ($channelName === '') {
+        return response()->json(['success' => false, 'status' => 'invalid'], 422);
+    }
+    $state = \Illuminate\Support\Facades\Cache::get("call_state_{$channelName}");
+    if (!$state || !is_array($state)) {
+        return response()->json([
+            'success' => true,
+            'status'  => 'unknown',
+        ]);
+    }
+    $status = $state['status'] ?? 'ringing';
+    $startedAt = (int)($state['started_at'] ?? 0);
+    if ($status === 'ringing' && $startedAt > 0 && (now()->getTimestamp() - $startedAt) > 65) {
+        $status = 'expired';
+    }
+    return response()->json([
+        'success' => true,
+        'status'  => $status,
+        'state'   => $state,
     ]);
 });
 

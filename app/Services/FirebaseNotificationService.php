@@ -92,6 +92,7 @@ class FirebaseNotificationService
 
         $title = "مكالمة واردة من " . ($callerName ?: "المالك");
         $body = "اضغط هنا للرد على المكالمة الصوتية 📞";
+        $sentTs = (string)now()->getTimestamp();
 
         $message = [
             'message' => [
@@ -101,20 +102,22 @@ class FirebaseNotificationService
                     'body'  => $body,
                 ],
                 'data' => [
-                    'click_action'  => 'FLUTTER_NOTIFICATION_CLICK',
-                    'type'          => 'incoming_call',
-                    'channel_name'  => (string)$channelName,
-                    'caller_name'   => (string)$callerName,
-                    'caller_id'     => (string)$callerId,
-                    'caller_photo'  => (string)($callerPhoto ?? ''),
-                    'token'         => (string)($agoraToken ?? ''),
-                    'title'         => (string)$title,
-                    'body'          => (string)$body,
+                    'click_action'    => 'FLUTTER_NOTIFICATION_CLICK',
+                    'type'            => 'incoming_call',
+                    'channel_name'    => (string)$channelName,
+                    'caller_name'     => (string)$callerName,
+                    'caller_id'       => (string)$callerId,
+                    'caller_photo'    => (string)($callerPhoto ?? ''),
+                    'token'           => (string)($agoraToken ?? ''),
+                    'call_started_ts' => $sentTs,
+                    'title'           => (string)$title,
+                    'body'            => (string)$body,
                 ],
                 'apns' => [
                     'headers' => [
-                        'apns-priority'  => '10',
-                        'apns-push-type' => 'alert',
+                        'apns-priority'    => '10',
+                        'apns-push-type'   => 'alert',
+                        'apns-collapse-id' => 'incoming_call_8888',
                     ],
                     'payload' => [
                         'aps' => [
@@ -122,20 +125,24 @@ class FirebaseNotificationService
                                 'title' => $title,
                                 'body'  => $body,
                             ],
-                            'sound' => 'default',
-                            'badge' => 1,
-                            'content-available' => 1,
+                            'sound'              => 'default',
+                            'badge'              => 1,
+                            'content-available'  => 1,
+                            'interruption-level' => 'time-sensitive',
                         ],
                     ],
                 ],
                 'android' => [
-                    'priority' => 'HIGH',
+                    'priority'     => 'HIGH',
+                    'ttl'          => '60s',
+                    'collapse_key' => 'incoming_call_8888',
                     'notification' => [
-                        'sound'                 => 'default',
-                        'channel_id'            => 'incoming_calls_channel',
-                        'notification_priority' => 'PRIORITY_MAX',
-                        'visibility'            => 'PUBLIC',
-                        'default_sound'         => true,
+                        'tag'                     => 'incoming_call_8888',
+                        'sound'                   => 'default',
+                        'channel_id'              => 'incoming_calls_channel',
+                        'notification_priority'   => 'PRIORITY_MAX',
+                        'visibility'              => 'PUBLIC',
+                        'default_sound'           => true,
                         'default_vibrate_timings' => true,
                     ],
                 ],

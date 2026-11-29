@@ -16,11 +16,12 @@ class CallSignalEvent implements ShouldBroadcastNow
     public $callerName;
     public $receiverId;
     public $callerId;
-    public $type; // 'incoming' (اتصال جديد) أو 'hangup' (إلغاء)
+    public $type; // 'incoming', 'accept', 'reject', 'hangup'
     public $token;
     public $callerPhoto;
+    public $receiverRole;
 
-    public function __construct($channelName, $callerName, $receiverId, $type = 'incoming', $callerId = null, $token = null, $callerPhoto = null)
+    public function __construct($channelName, $callerName, $receiverId, $type = 'incoming', $callerId = null, $token = null, $callerPhoto = null, $receiverRole = null)
     {
         $this->channelName = $channelName;
         $this->callerName = $callerName;
@@ -29,6 +30,7 @@ class CallSignalEvent implements ShouldBroadcastNow
         $this->callerId = $callerId;
         $this->token = $token;
         $this->callerPhoto = $callerPhoto;
+        $this->receiverRole = $receiverRole;
     }
 
     public function broadcastOn(): array
