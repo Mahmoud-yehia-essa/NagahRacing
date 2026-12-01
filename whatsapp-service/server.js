@@ -9,9 +9,68 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
     delay
 } = require('@whiskeysockets/baileys');
+
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+
+/**
+ * Resolve the LIVE WhatsApp Web client version to prevent 405 Connection Failure
+ * caused by stale hardcoded versions in fetchLatestBaileysVersion().
+ */
+async function resolveWaVersion(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedWaVersion && (now - cachedWaVersionAt) < 30 * 60 * 1000) {
+        return cachedWaVersion;
+    }
+
+    // 1. Primary: Official Baileys live WA Web version fetcher
+    if (typeof fetchLatestWaWebVersion === 'function') {
+        try {
+            const res = await fetchLatestWaWebVersion({});
+            if (res && Array.isArray(res.version) && res.version.length === 3 && res.version[2] > 0) {
+                cachedWaVersion = res.version;
+                cachedWaVersionAt = now;
+                console.log(`[Nagah WhatsApp] Resolved live WA Web version: ${cachedWaVersion.join('.')}`);
+                return cachedWaVersion;
+            }
+        } catch (err) {
+            console.warn('[Nagah WhatsApp] fetchLatestWaWebVersion failed:', err.message || err);
+        }
+    }
+
+    // 2. Fallback: Direct parse from web.whatsapp.com/sw.js
+    try {
+        const resp = await fetch('https://web.whatsapp.com/sw.js', {
+            headers: {
+                'sec-fetch-site': 'none',
+                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }
+        });
+        if (resp.ok) {
+            const text = await resp.text();
+            const match = text.match(/client_revision\\":(\d+)/) || text.match(/"client_revision":(\d+)/);
+            if (match && match[1]) {
+                cachedWaVersion = [2, 3000, parseInt(match[1], 10)];
+                cachedWaVersionAt = now;
+                console.log(`[Nagah WhatsApp] Resolved WA Web version via sw.js: ${cachedWaVersion.join('.')}`);
+                return cachedWaVersion;
+            }
+        }
+    } catch (err) {
+        console.warn('[Nagah WhatsApp] Direct sw.js version fetch failed:', err.message || err);
+    }
+
+    // 3. Last resort: Baileys repo fallback
+    const fallback = await fetchLatestBaileysVersion();
+    cachedWaVersion = fallback.version;
+    cachedWaVersionAt = now;
+    console.log(`[Nagah WhatsApp] Using fallback Baileys version: ${cachedWaVersion.join('.')}`);
+    return cachedWaVersion;
+}
 
 // Prevent any unhandled error from crashing the Node.js process
 process.on('uncaughtException', (err) => {
@@ -170,7 +229,7 @@ async function initSession(rawId, forceNew = false) {
         session.connectionStatus = hasSavedCreds ? 'reconnecting' : 'initializing';
 
         const { state, saveCreds } = await useMultiFileAuthState(session.authDir);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await resolveWaVersion(forceNew);
 
         const sock = makeWASocket({
             version,
@@ -180,7 +239,7 @@ async function initSession(rawId, forceNew = false) {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger),
             },
-            browser: ['Nagah Racing Gateway', 'Chrome', '120.0.0'],
+            browser: ['Nagah Racing Gateway', 'Chrome', '131.0.0'],
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
@@ -231,9 +290,14 @@ async function initSession(rawId, forceNew = false) {
                     DisconnectReason.multideviceMismatch,
                     401,
                     403,
-                    405,
                 ];
                 const isFatalAuth = fatalAuthCodes.includes(statusCode);
+
+                // On 405 (WA Web protocol version bump), invalidate cached version immediately without deleting auth
+                if (statusCode === 405) {
+                    cachedWaVersion = null;
+                    cachedWaVersionAt = 0;
+                }
 
                 console.log(`[Nagah WhatsApp][${session.id}] Connection closed (Code: ${statusCode}, Reason: ${errorMsg})`);
 
