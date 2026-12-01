@@ -85,6 +85,12 @@ function getOrCreateSessionState(rawId) {
     return sessions.get(id);
 }
 
+function extractCleanPhone(rawId) {
+    if (!rawId) return null;
+    const cleaned = String(rawId).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+    return cleaned || null;
+}
+
 function checkExistingCreds(session) {
     try {
         const credsPath = path.join(session.authDir, 'creds.json');
@@ -92,8 +98,7 @@ function checkExistingCreds(session) {
             const raw = fs.readFileSync(credsPath, 'utf8');
             const parsed = JSON.parse(raw);
             if (parsed && parsed.me && parsed.me.id) {
-                const rawId = parsed.me.id;
-                session.connectedPhone = rawId.split(':')[0] || rawId.split('@')[0];
+                session.connectedPhone = extractCleanPhone(parsed.me.id);
                 session.connectedName = parsed.me.name || 'Nagah Racing WhatsApp';
                 return true;
             }
@@ -128,7 +133,7 @@ function clearAuthFiles(session) {
 async function initSession(rawId, forceNew = false) {
     const session = getOrCreateSessionState(rawId);
 
-    if (session.isInitializing) {
+    if (session.isInitializing && !forceNew) {
         console.log(`[Nagah WhatsApp][${session.id}] Already initializing, skipping duplicate call`);
         return session;
     }
@@ -210,7 +215,7 @@ async function initSession(rawId, forceNew = false) {
                 session.currentPairingCode = null;
 
                 const rawUserId = sock.user?.id || '';
-                session.connectedPhone = rawUserId.split(':')[0] || rawUserId.split('@')[0] || session.connectedPhone || 'Unknown';
+                session.connectedPhone = extractCleanPhone(rawUserId) || session.connectedPhone || 'Unknown';
                 session.connectedName = sock.user?.name || session.connectedName || 'Nagah Racing';
 
                 console.log(`[Nagah WhatsApp][${session.id}] Connected as ${session.connectedName} (+${session.connectedPhone})`);
@@ -219,7 +224,16 @@ async function initSession(rawId, forceNew = false) {
             if (connection === 'close') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const errorMsg = lastDisconnect?.error?.message || 'Connection lost';
-                const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+                const fatalAuthCodes = [
+                    DisconnectReason.loggedOut,
+                    DisconnectReason.badSession,
+                    DisconnectReason.forbidden,
+                    DisconnectReason.multideviceMismatch,
+                    401,
+                    403,
+                    405,
+                ];
+                const isFatalAuth = fatalAuthCodes.includes(statusCode);
 
                 console.log(`[Nagah WhatsApp][${session.id}] Connection closed (Code: ${statusCode}, Reason: ${errorMsg})`);
 
@@ -228,19 +242,37 @@ async function initSession(rawId, forceNew = false) {
                     return;
                 }
 
-                if (isLoggedOut) {
-                    console.log(`[Nagah WhatsApp][${session.id}] Logged out from phone. Resetting session...`);
-                    session.connectionStatus = 'disconnected';
+                if (isFatalAuth) {
+                    console.log(`[Nagah WhatsApp][${session.id}] Session invalidated (Code ${statusCode}). Clearing auth and generating fresh QR...`);
+                    session.connectionStatus = 'initializing';
                     session.connectedPhone = null;
                     session.connectedName = null;
                     session.currentQr = null;
                     session.currentPairingCode = null;
+                    session.reconnectAttempts = 0;
                     clearAuthFiles(session);
 
                     session.isInitializing = false;
-                    session.reconnectTimer = setTimeout(() => initSession(session.id, false), 2000);
+                    session.reconnectTimer = setTimeout(() => initSession(session.id, true), 1200);
                 } else {
                     session.reconnectAttempts++;
+
+                    // Prevent infinite stuck "reconnecting" spinner: after 6 failed attempts, reset to fresh QR
+                    if (session.reconnectAttempts >= 6) {
+                        console.log(`[Nagah WhatsApp][${session.id}] Reached ${session.reconnectAttempts} failed reconnect attempts. Resetting session for fresh QR...`);
+                        session.connectionStatus = 'initializing';
+                        session.connectedPhone = null;
+                        session.connectedName = null;
+                        session.currentQr = null;
+                        session.currentPairingCode = null;
+                        session.reconnectAttempts = 0;
+                        clearAuthFiles(session);
+
+                        session.isInitializing = false;
+                        session.reconnectTimer = setTimeout(() => initSession(session.id, true), 1500);
+                        return;
+                    }
+
                     session.connectionStatus = 'reconnecting';
                     console.log(`[Nagah WhatsApp][${session.id}] Reconnecting attempt #${session.reconnectAttempts}...`);
 
@@ -307,13 +339,14 @@ async function handlePairingCode(req, res, sessionId) {
         const id = sanitizeSessionId(sessionId);
         const session = getOrCreateSessionState(id);
 
-        if (!session.sock) {
-            await initSession(id, false);
-            await delay(2000);
-        }
-
         if (session.connectionStatus === 'connected') {
             return res.status(400).json({ success: false, message: 'WhatsApp is already connected' });
+        }
+
+        // If stale creds are stuck reconnecting, reset cleanly so Baileys allows pairing code
+        if (session.connectionStatus === 'reconnecting' || !session.sock) {
+            await initSession(id, session.connectionStatus === 'reconnecting');
+            await delay(2000);
         }
 
         const code = await session.sock.requestPairingCode(phone);
@@ -393,9 +426,11 @@ async function handleLogout(req, res, sessionId) {
         }
 
         if (session.sock) {
-            try {
-                await session.sock.logout();
-            } catch (e) {}
+            if (session.connectionStatus === 'connected') {
+                try {
+                    await Promise.race([session.sock.logout(), delay(1500)]);
+                } catch (e) {}
+            }
             try {
                 session.sock.ev.removeAllListeners();
                 session.sock.ws?.close();
@@ -404,19 +439,20 @@ async function handleLogout(req, res, sessionId) {
         }
 
         clearAuthFiles(session);
-        session.connectionStatus = 'disconnected';
+        session.isInitializing = false;
+        session.connectionStatus = 'initializing';
         session.connectedPhone = null;
         session.connectedName = null;
         session.currentQr = null;
         session.currentPairingCode = null;
         session.reconnectAttempts = 0;
 
-        session.reconnectTimer = setTimeout(() => initSession(id, true), 1500);
+        session.reconnectTimer = setTimeout(() => initSession(id, true), 400);
 
         res.json({
             success: true,
             session_id: id,
-            message: 'WhatsApp session logged out and reset successfully'
+            message: 'تم مسح الجلسة السابقة وجاري توليد رمز QR جديد...'
         });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });

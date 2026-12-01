@@ -465,16 +465,25 @@
                                                     </button>
                                                 </div>
 
-                                                <div id="reconnectingContainer" style="display: {{ (!$isOffline && $isReconnecting) ? 'flex' : 'none' }}; width: 240px; height: 240px;" class="align-items-center justify-content-center flex-column text-center p-3">
-                                                    <div class="spinner-border text-primary mb-3" style="width: 2.5rem; height: 2.5rem;" role="status"></div>
+                                                <div id="reconnectingContainer" style="display: {{ (!$isOffline && $isReconnecting) ? 'flex' : 'none' }}; width: 255px; min-height: 250px;" class="align-items-center justify-content-center flex-column text-center p-3">
+                                                    <div class="spinner-border text-primary mb-2" style="width: 2.3rem; height: 2.3rem;" role="status"></div>
                                                     <h6 class="fw-bold text-primary mb-1">جاري استعادة الاتصال...</h6>
-                                                    <p class="text-muted small mb-2" style="font-size: 0.78rem;">يتم الاتصال تلقائياً بجلسة حسابك دون الحاجة لإعادة المسح.</p>
-                                                    <span class="badge bg-light text-primary border" dir="ltr" id="reconnectingPhoneBadge" style="display: {{ !empty($status['phone']) ? 'inline-block' : 'none' }};">{{ !empty($status['phone']) ? ('+' . $status['phone']) : '' }}</span>
+                                                    <p class="text-muted small mb-2" style="font-size: 0.78rem;">يتم محاولة الاتصال تلقائياً بالجلسة المحفوظة. إذا استمر التحميل يمكنك توليد رمز QR جديد فوراً.</p>
+                                                    @php
+                                                        $cleanReconnectingPhone = !empty($status['phone']) ? preg_replace('/[^0-9]/', '', explode('@', explode(':', (string) $status['phone'])[0])[0]) : '';
+                                                    @endphp
+                                                    <span class="badge bg-light text-primary border mb-3" dir="ltr" id="reconnectingPhoneBadge" style="display: {{ !empty($cleanReconnectingPhone) ? 'inline-block' : 'none' }};">{{ !empty($cleanReconnectingPhone) ? ('+' . $cleanReconnectingPhone) : '' }}</span>
+                                                    <button type="button" class="btn btn-sm btn-warning text-dark fw-bold px-3 py-2 rounded-pill shadow-sm" onclick="resetSessionForNewQr(this)">
+                                                        <i class="bx bx-qr-scan me-1"></i> توليد رمز QR جديد
+                                                    </button>
                                                 </div>
 
-                                                <div id="qrLoadingSpinner" style="display: {{ (!$isOffline && !$isReconnecting && !$hasQr) ? 'flex' : 'none' }}; width: 240px; height: 240px;" class="align-items-center justify-content-center flex-column text-center">
-                                                    <div class="spinner-border text-success mb-3" style="width: 3rem; height: 3rem;" role="status"></div>
-                                                    <span class="text-muted small fw-bold">جاري تهيئة رمز QR الخاص بك...</span>
+                                                <div id="qrLoadingSpinner" style="display: {{ (!$isOffline && !$isReconnecting && !$hasQr) ? 'flex' : 'none' }}; width: 255px; min-height: 250px;" class="align-items-center justify-content-center flex-column text-center p-3">
+                                                    <div class="spinner-border text-success mb-3" style="width: 2.8rem; height: 2.8rem;" role="status"></div>
+                                                    <span class="text-muted small fw-bold mb-3">جاري تهيئة رمز QR الخاص بك...</span>
+                                                    <button type="button" class="btn btn-sm btn-outline-success fw-bold px-3 py-1 rounded-pill" onclick="resetSessionForNewQr(this)">
+                                                        <i class="bx bx-refresh me-1"></i> إعادة توليد رمز QR
+                                                    </button>
                                                 </div>
 
                                                 <div id="qrImageWrapper" style="display: {{ (!$isOffline && !$isReconnecting && $hasQr) ? 'block' : 'none' }}; position: relative;">
@@ -845,6 +854,45 @@
             });
         };
 
+        window.resetSessionForNewQr = function(btnEl) {
+            if (!confirm('سيتم مسح الجلسة العالقة وتوليد رمز QR جديد للربط مع رقم الواتساب. هل تريد المتابعة؟')) {
+                return;
+            }
+            var btn = $(btnEl);
+            var originalHtml = btn.html();
+            btn.prop('disabled', true).html('<i class="bx bx-loader bx-spin me-1"></i> جاري توليد QR جديد...');
+
+            $.ajax({
+                url: "{{ route('whatsapp.gateway.disconnect') }}",
+                type: "POST",
+                headers: { 'Accept': 'application/json' },
+                data: { _token: "{{ csrf_token() }}" },
+                success: function(res) {
+                    btn.prop('disabled', false).html(originalHtml);
+                    $('#reconnectingContainer, #serviceOfflineContainer, #qrImageWrapper').hide();
+                    $('#qrLoadingSpinner').css('display', 'flex');
+                    $('#cardStatusText').text('جاري توليد QR جديد...').css('color', '#d97706');
+                    $('#cardConnectedPhone').text('جاري تهيئة الجلسة...');
+                    $('#qrRefreshNotice').html('<i class="bx bx-loader bx-spin text-success me-1"></i> جاري توليد رمز QR جديد...');
+                    setTimeout(checkWhatsAppStatus, 1200);
+                    setTimeout(checkWhatsAppStatus, 2600);
+                },
+                error: function(xhr) {
+                    btn.prop('disabled', false).html(originalHtml);
+                    if (xhr.status === 401 || xhr.status === 403) {
+                        window.location.reload();
+                        return;
+                    }
+                    alert('حدث خطأ أثناء إعادة تهيئة الجلسة. حاول مرة أخرى.');
+                }
+            });
+        };
+
+        function cleanPhoneDisplay(raw) {
+            if (!raw) return '';
+            return String(raw).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+        }
+
         function checkWhatsAppStatus() {
             $.ajax({
                 url: "{{ route('whatsapp.gateway.ajax_status') }}",
@@ -855,17 +903,18 @@
                         window.location.reload();
                         return;
                     }
+                    var cleanPhone = cleanPhoneDisplay(data.phone);
                     if (data.is_connected) {
                         $('#scanQrContainer').hide();
                         $('#connectedContainer').show();
-                        $('#connectedPhoneDisplay').text('+' + data.phone);
+                        $('#connectedPhoneDisplay').text(cleanPhone ? ('+' + cleanPhone) : '');
                         if (data.name) $('#connectedNameDisplay').text(data.name);
                         $('#cardStatusText').text('متصل بنجاح').css('color', '#059669');
-                        $('#cardConnectedPhone').text('+' + data.phone);
+                        $('#cardConnectedPhone').text(cleanPhone ? ('+' + cleanPhone) : '');
                         $('#topStatusIndicator').html(
                             '<span class="badge bg-success px-3 py-2 fs-6 shadow-sm d-flex align-items-center gap-2">' +
                             '<span class="pulse-dot bg-white"></span>' +
-                            '<span dir="ltr">متصل: +' + data.phone + '</span></span>'
+                            '<span dir="ltr">متصل: +' + cleanPhone + '</span></span>'
                         );
                     } else {
                         $('#connectedContainer').hide();
@@ -873,17 +922,20 @@
 
                         if (!data.online || data.status === 'service_offline') {
                             $('#qrImageWrapper, #qrLoadingSpinner, #reconnectingContainer').hide();
-                            $('#serviceOfflineContainer').show();
+                            $('#serviceOfflineContainer').css('display', 'flex');
                             $('#cardStatusText').text('الخادم متوقف').css('color', '#dc2626');
                             $('#topStatusIndicator').html('<span class="badge bg-danger px-3 py-2 fs-6 shadow-sm">الخادم متوقف</span>');
                             $('#qrRefreshNotice').html('<i class="bx bx-error text-danger me-1"></i> الخادم متوقف');
                         } else if (data.status === 'reconnecting') {
                             $('#qrImageWrapper, #qrLoadingSpinner, #serviceOfflineContainer').hide();
-                            $('#reconnectingContainer').show();
-                            if (data.phone) $('#reconnectingPhoneBadge').text('+' + data.phone).show();
+                            $('#reconnectingContainer').css('display', 'flex');
+                            if (cleanPhone) $('#reconnectingPhoneBadge').text('+' + cleanPhone).show();
+                            else $('#reconnectingPhoneBadge').hide();
+                            var attemptsText = data.reconnect_attempts > 0 ? (' (محاولة ' + data.reconnect_attempts + ')') : '';
                             $('#cardStatusText').text('جاري استعادة الاتصال...').css('color', '#2563eb');
+                            $('#cardConnectedPhone').text(cleanPhone ? ('+' + cleanPhone) : 'يمكنك توليد QR جديد');
                             $('#topStatusIndicator').html('<span class="badge bg-info text-dark px-3 py-2 fs-6 shadow-sm">جاري استعادة الاتصال...</span>');
-                            $('#qrRefreshNotice').html('<i class="bx bx-loader bx-spin text-primary me-1"></i> جاري استعادة الاتصال...');
+                            $('#qrRefreshNotice').html('<i class="bx bx-loader bx-spin text-primary me-1"></i> جاري استعادة الاتصال' + attemptsText);
                         } else if (data.qr) {
                             $('#serviceOfflineContainer, #reconnectingContainer, #qrLoadingSpinner').hide();
                             $('#whatsappQrImage').attr('src', data.qr);
@@ -894,7 +946,7 @@
                             $('#qrRefreshNotice').html('<i class="bx bx-refresh bx-spin me-1 text-success"></i> فحص الاتصال التلقائي نشط');
                         } else {
                             $('#serviceOfflineContainer, #reconnectingContainer, #qrImageWrapper').hide();
-                            $('#qrLoadingSpinner').show();
+                            $('#qrLoadingSpinner').css('display', 'flex');
                             $('#cardStatusText').text('جاري التهيئة...').css('color', '#6b7280');
                             $('#qrRefreshNotice').html('<i class="bx bx-refresh bx-spin me-1 text-success"></i> فحص الاتصال التلقائي نشط');
                         }

@@ -262,6 +262,10 @@ class WhatsAppGatewayController extends Controller
 
         $result = $this->whatsappService->disconnect($account);
 
+        if ($request->ajax() || $request->wantsJson()) {
+            return response()->json($result);
+        }
+
         return redirect()->back()->with([
             'message'    => $result['message'],
             'alert-type' => 'success',
