@@ -23,7 +23,7 @@ class LocationUpdated implements ShouldBroadcastNow
     /**
      * استقبال السجل الجديد المضاف للتو أو جلسة التدريب المحدثة
      */
-    public function __construct($log = null, $heading = null, $session = null, $recentLogs = null)
+    public function __construct($log = null, $heading = null, $session = null, $recentLogs = null, $reanchorStart = false)
     {
         if ($log && $heading !== null) {
             $log->setAttribute('heading', (float)$heading);
@@ -37,6 +37,7 @@ class LocationUpdated implements ShouldBroadcastNow
             $this->sessionId = $resolvedSession->id;
             $exactDist = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $resolvedSession->id);
             $distVal = $exactDist !== null ? (float)$exactDist : (float)($resolvedSession->round_distance_km ?? 0);
+            $minValidLogId = \Illuminate\Support\Facades\Cache::get('session_min_valid_log_id_' . $resolvedSession->id);
             $this->sessionStats = [
                 'current_speed' => number_format((float)($resolvedSession->speed ?? 0), 2, '.', ''),
                 'average_speed' => number_format((float)($resolvedSession->average_speed ?? 0), 2, '.', ''),
@@ -44,6 +45,8 @@ class LocationUpdated implements ShouldBroadcastNow
                 'exact_distance_km' => round($distVal, 4),
                 'round_time' => $resolvedSession->round_time ?? '00:00:00',
                 'round_status' => $resolvedSession->round_status,
+                'reanchor_start' => (bool)$reanchorStart,
+                'min_valid_log_id' => $minValidLogId !== null ? (int)$minValidLogId : null,
                 'worker_online_status' => ($resolvedSession->relationLoaded('worker') && $resolvedSession->worker)
                     ? ($resolvedSession->worker->online_status ?? ($resolvedSession->worker->is_online ? 'online' : 'offline'))
                     : null,

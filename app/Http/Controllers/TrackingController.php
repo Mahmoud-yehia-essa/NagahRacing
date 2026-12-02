@@ -25,11 +25,14 @@ class TrackingController extends Controller
             'location_name' => 'nullable|string',
             'heading' => 'nullable|numeric',
             'path_points' => 'nullable|array',
+            'reanchor_start' => 'nullable|boolean',
         ]);
 
         $sessionId = (int)$validated['training_session_id'];
         $heading = isset($validated['heading']) ? (float)$validated['heading'] : null;
         $currentSpeed = max(0.0, (float)($validated['speed'] ?? 0));
+        $reanchorStartRequested = $request->boolean('reanchor_start');
+        $appliedStartReanchor = false;
         $now = now();
 
         // 2. تجهيز سلسلة النقاط (النقاط البينية المجمعة أثناء الإرسال + النقطة الحالية) لضمان عدم ضياع أي منحنى
@@ -89,6 +92,19 @@ class TrackingController extends Controller
         $session = TrainingSession::find($sessionId);
         $cacheCoordKey = 'session_last_coord_' . $sessionId;
         $cacheDistKey = 'session_exact_dist_' . $sessionId;
+
+        // تصحيح نقطة البداية تلقائياً في الثواني الأولى عند تثبيت قفل الأقمار الصناعية الحقيقي (خارج الأسوار/المباني)
+        if ($reanchorStartRequested && $session && ($session->logs_count ?? 0) <= 12 && (float)($session->round_distance_km ?? 0) < 0.05) {
+            SessionSpeedLog::where('training_session_id', $sessionId)->delete();
+            Cache::put($cacheDistKey, 0.0, 86400);
+            Cache::put('session_route_dist_' . $sessionId, 0.0, 86400);
+            Cache::forget($cacheCoordKey);
+            Cache::forget('session_compact_route_v3_' . $sessionId);
+            $session->logs_count = 0;
+            $session->round_distance_km = 0.00;
+            $appliedStartReanchor = true;
+        }
+
         $lastCoordinate = Cache::get($cacheCoordKey);
 
         // Fetch recent logs once (fast indexed scan) for BOTH last-coordinate fallback,
@@ -202,15 +218,21 @@ class TrackingController extends Controller
         $pointsToProcess = $dedupedPoints;
 
         // Avoid bloating session_speed_logs with identical stationary heartbeat rows every 2.5s
+        // (and block stationary pre-movement wobble at 0.00 km so no stray pre-start hook is recorded!)
         $reusedStationaryLog = null;
-        if (count($pointsToProcess) === 1 && $lastCoordinate && $currentSpeed < 0.5) {
+        if (!$appliedStartReanchor && count($pointsToProcess) === 1 && $lastCoordinate && $currentSpeed < 0.5) {
             $singleDist = $this->getDistance(
                 $lastCoordinate['latitude'],
                 $lastCoordinate['longitude'],
                 $pointsToProcess[0]['latitude'],
                 $pointsToProcess[0]['longitude']
             );
-            if ($singleDist < 0.0012) {
+            $isZeroDistStart = $session
+                && (float)($session->round_distance_km ?? 0) < 0.002
+                && (float)($validated['distance_km'] ?? 0) < 0.002
+                && ($session->logs_count ?? 0) <= 2;
+            $stationaryReuseLimitKm = $isZeroDistStart ? 0.008 : 0.0012;
+            if ($singleDist < $stationaryReuseLimitKm) {
                 $existingLatestLog = SessionSpeedLog::where('training_session_id', $sessionId)
                     ->orderBy('id', 'desc')
                     ->first();
@@ -286,6 +308,9 @@ class TrackingController extends Controller
                 }
             }
             if (!empty($createdLogs)) {
+                if ($appliedStartReanchor && isset($createdLogs[0]->id)) {
+                    Cache::put('session_min_valid_log_id_' . $sessionId, (int)$createdLogs[0]->id, 86400);
+                }
                 Cache::forget('session_compact_route_v3_' . $sessionId);
             }
         }
@@ -414,10 +439,12 @@ class TrackingController extends Controller
             }
         }
 
-        // 4. بث السجل الجديد (مع أي نقاط منحنى بينية) فوراً عبر الويب سوكيت لحظياً وبدون تأخير
+        // 4. بث السجل الجديد (مع أي نقاط منحنى بينية أو تصحيح لنقطة البداية) فوراً عبر الويب سوكيت لحظياً وبدون تأخير
         try {
-            $recentLogsPayload = count($createdLogs) > 1 ? array_slice($createdLogs, -40) : null;
-            broadcast(new LocationUpdated($log, $heading, $session, $recentLogsPayload));
+            $recentLogsPayload = ($appliedStartReanchor || count($createdLogs) > 1)
+                ? array_slice($createdLogs, -40)
+                : null;
+            broadcast(new LocationUpdated($log, $heading, $session, $recentLogsPayload, $appliedStartReanchor));
         } catch (\Exception $e) {
             Log::warning('WebSocket broadcast failed: ' . $e->getMessage());
         }

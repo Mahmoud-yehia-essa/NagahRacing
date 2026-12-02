@@ -1463,6 +1463,10 @@ class TrainingSessionController extends Controller
         $sessionPayload = $session->toArray();
         $sessionPayload['round_distance_km'] = number_format($resolvedDist, 2, '.', '');
         $sessionPayload['exact_distance_km'] = round($resolvedDist, 4);
+        $minValidLogId = \Illuminate\Support\Facades\Cache::get('session_min_valid_log_id_' . $session->id);
+        if ($minValidLogId !== null) {
+            $sessionPayload['min_valid_log_id'] = (int)$minValidLogId;
+        }
         $sessionPayload['speed_logs'] = $formattedLogs;
 
         return response()->json([
@@ -1887,6 +1891,7 @@ class TrainingSessionController extends Controller
         // Initialize exact distance cache & seed initial coordinate log so start-to-first-move distance is never lost
         \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, 0.0, 86400);
         \Illuminate\Support\Facades\Cache::put('session_route_dist_' . $session->id, 0.0, 86400);
+        \Illuminate\Support\Facades\Cache::forget('session_min_valid_log_id_' . $session->id);
         if ($hasInitialCoords) {
             $initLat = (float)$request->latitude;
             $initLng = (float)$request->longitude;
