@@ -93,8 +93,8 @@ class TrackingController extends Controller
         $cacheCoordKey = 'session_last_coord_' . $sessionId;
         $cacheDistKey = 'session_exact_dist_' . $sessionId;
 
-        // تصحيح نقطة البداية تلقائياً في الثواني الأولى عند تثبيت قفل الأقمار الصناعية الحقيقي (خارج الأسوار/المباني)
-        if ($reanchorStartRequested && $session && ($session->logs_count ?? 0) <= 12 && (float)($session->round_distance_km ?? 0) < 0.05) {
+        // تصحيح نقطة البداية تلقائياً في الثواني الأولى عند تثبيت قفل الأقمار الصناعية الحقيقي أو المسقط الحركي لبداية المسار (خارج الأسوار/الأشجار)
+        if ($reanchorStartRequested && $session && ($session->logs_count ?? 0) <= 25 && (float)($session->round_distance_km ?? 0) < 0.065) {
             SessionSpeedLog::where('training_session_id', $sessionId)->delete();
             Cache::put($cacheDistKey, 0.0, 86400);
             Cache::put('session_route_dist_' . $sessionId, 0.0, 86400);
