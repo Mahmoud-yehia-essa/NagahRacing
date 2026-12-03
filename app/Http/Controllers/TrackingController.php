@@ -99,7 +99,7 @@ class TrackingController extends Controller
             Cache::put($cacheDistKey, 0.0, 86400);
             Cache::put('session_route_dist_' . $sessionId, 0.0, 86400);
             Cache::forget($cacheCoordKey);
-            Cache::forget('session_compact_route_v4_' . $sessionId);
+            Cache::forget('session_compact_route_v5_' . $sessionId);
             $session->logs_count = 0;
             $session->round_distance_km = 0.00;
             $appliedStartReanchor = true;
@@ -238,6 +238,19 @@ class TrackingController extends Controller
                     ->first();
                 if ($existingLatestLog) {
                     $reusedStationaryLog = $existingLatestLog;
+                    // Refine the settled stopping coordinate on real post-movement stops without creating duplicate stationary rows
+                    if (!$isZeroDistStart && $singleDist >= 0.00020) {
+                        $reusedStationaryLog->latitude = $pointsToProcess[0]['latitude'];
+                        $reusedStationaryLog->longitude = $pointsToProcess[0]['longitude'];
+                        $reusedStationaryLog->speed = $pointsToProcess[0]['speed'];
+                        $reusedStationaryLog->save();
+                        $lastCoordinate = [
+                            'latitude' => (float)$pointsToProcess[0]['latitude'],
+                            'longitude' => (float)$pointsToProcess[0]['longitude'],
+                            'unix' => (float)$now->getTimestamp(),
+                        ];
+                        Cache::forget('session_compact_route_v5_' . $sessionId);
+                    }
                     if ($pointsToProcess[0]['heading'] !== null) {
                         $reusedStationaryLog->setAttribute('heading', (float)$pointsToProcess[0]['heading']);
                     }
@@ -311,7 +324,7 @@ class TrackingController extends Controller
                 if ($appliedStartReanchor && isset($createdLogs[0]->id)) {
                     Cache::put('session_min_valid_log_id_' . $sessionId, (int)$createdLogs[0]->id, 86400);
                 }
-                Cache::forget('session_compact_route_v4_' . $sessionId);
+                Cache::forget('session_compact_route_v5_' . $sessionId);
             }
         }
 
@@ -490,15 +503,30 @@ class TrackingController extends Controller
     }
 
     /**
-     * Calculate distance between two coordinates in kilometers using Haversine formula.
+     * Calculate exact WGS-84 ellipsoidal geodesic distance between two coordinates in kilometers (Hubeny formula).
      */
     private function getDistance($lat1, $lon1, $lat2, $lon2)
     {
-        $earthRadius = 6371; // km
-        $dLat = deg2rad($lat2 - $lat1);
-        $dLon = deg2rad($lon2 - $lon1);
-        $a = sin($dLat/2) * sin($dLat/2) + cos(deg2rad($lat1)) * cos(deg2rad($lat2)) * sin($dLon/2) * sin($dLon/2);
-        $c = 2 * atan2(sqrt($a), sqrt(1-$a));
-        return $earthRadius * $c;
+        $lat1F = (float)$lat1;
+        $lon1F = (float)$lon1;
+        $lat2F = (float)$lat2;
+        $lon2F = (float)$lon2;
+        if (abs($lat2F - $lat1F) > 2.0 || abs($lon2F - $lon1F) > 2.0) {
+            $earthRadius = 6371.0088; // IUGG mean radius in km for very long arcs
+            $dLat = deg2rad($lat2F - $lat1F);
+            $dLon = deg2rad($lon2F - $lon1F);
+            $a = sin($dLat / 2) * sin($dLat / 2) + cos(deg2rad($lat1F)) * cos(deg2rad($lat2F)) * sin($dLon / 2) * sin($dLon / 2);
+            $c = 2 * atan2(sqrt($a), sqrt(max(0.0, 1.0 - $a)));
+            return $earthRadius * $c;
+        }
+        $meanLatRad = deg2rad(($lat1F + $lat2F) * 0.5);
+        $sinLat = sin($meanLatRad);
+        $e2 = 0.00669437999014; // WGS-84 first eccentricity squared
+        $w = sqrt(max(1e-12, 1.0 - $e2 * $sinLat * $sinLat));
+        $meridionalRadiusKm = (6378.137 * (1.0 - $e2)) / ($w * $w * $w);
+        $primeVerticalRadiusKm = 6378.137 / $w;
+        $dLatKm = deg2rad($lat2F - $lat1F) * $meridionalRadiusKm;
+        $dLonKm = deg2rad($lon2F - $lon1F) * $primeVerticalRadiusKm * cos($meanLatRad);
+        return sqrt($dLatKm * $dLatKm + $dLonKm * $dLonKm);
     }
 }

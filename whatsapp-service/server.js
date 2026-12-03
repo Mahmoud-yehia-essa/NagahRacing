@@ -8,6 +8,7 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
+    Browsers,
     fetchLatestBaileysVersion,
     fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
@@ -130,6 +131,10 @@ function createEmptySessionState(sessionId) {
         connectedName: null,
         isInitializing: false,
         reconnectAttempts: 0,
+        consecutiveBadAuth: 0,
+        lastDisconnectCode: null,
+        lastDisconnectReason: null,
+        credsWriteChain: Promise.resolve(),
         reconnectTimer: null,
     };
 }
@@ -150,21 +155,62 @@ function extractCleanPhone(rawId) {
     return cleaned || null;
 }
 
-function checkExistingCreds(session) {
+function backupCredsFile(session) {
     try {
         const credsPath = path.join(session.authDir, 'creds.json');
+        const backupPath = path.join(session.authDir, 'creds.backup.json');
         if (fs.existsSync(credsPath)) {
             const raw = fs.readFileSync(credsPath, 'utf8');
             const parsed = JSON.parse(raw);
             if (parsed && parsed.me && parsed.me.id) {
-                session.connectedPhone = extractCleanPhone(parsed.me.id);
-                session.connectedName = parsed.me.name || 'Nagah Racing WhatsApp';
-                return true;
+                fs.writeFileSync(backupPath, raw, 'utf8');
             }
         }
     } catch (e) {
-        console.error(`[Nagah WhatsApp][${session.id}] Error reading creds.json:`, e.message);
+        // Ignore transient backup errors
     }
+}
+
+function checkExistingCreds(session) {
+    const credsPath = path.join(session.authDir, 'creds.json');
+    const backupPath = path.join(session.authDir, 'creds.backup.json');
+
+    const tryParse = (filePath) => {
+        if (!fs.existsSync(filePath)) return null;
+        const raw = fs.readFileSync(filePath, 'utf8');
+        if (!raw || !raw.trim()) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.me && parsed.me.id) {
+            return { raw, parsed };
+        }
+        return null;
+    };
+
+    try {
+        const main = tryParse(credsPath);
+        if (main) {
+            session.connectedPhone = extractCleanPhone(main.parsed.me.id);
+            session.connectedName = main.parsed.me.name || 'Nagah Racing WhatsApp';
+            return true;
+        }
+    } catch (e) {
+        console.error(`[Nagah WhatsApp][${session.id}] Corrupted creds.json detected:`, e.message);
+    }
+
+    // Attempt automatic recovery from creds.backup.json if creds.json was truncated on crash/restart
+    try {
+        const backup = tryParse(backupPath);
+        if (backup) {
+            fs.writeFileSync(credsPath, backup.raw, 'utf8');
+            session.connectedPhone = extractCleanPhone(backup.parsed.me.id);
+            session.connectedName = backup.parsed.me.name || 'Nagah Racing WhatsApp';
+            console.log(`[Nagah WhatsApp][${session.id}] Recovered creds.json automatically from backup!`);
+            return true;
+        }
+    } catch (e) {
+        console.error(`[Nagah WhatsApp][${session.id}] Backup recovery failed:`, e.message);
+    }
+
     return false;
 }
 
@@ -239,17 +285,36 @@ async function initSession(rawId, forceNew = false) {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger),
             },
-            browser: ['Nagah Racing Gateway', 'Chrome', '131.0.0'],
+            browser: typeof Browsers?.ubuntu === 'function'
+                ? Browsers.ubuntu('Chrome')
+                : ['Ubuntu', 'Chrome', '20.0.04'],
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
-            keepAliveIntervalMs: 25000,
+            keepAliveIntervalMs: 20000,
             emitOwnEvents: false,
-            markOnlineOnConnect: true,
+            markOnlineOnConnect: false,
+            syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
+            generateHighQualityLinkPreview: false,
             retryRequestDelayMs: 3000,
+            getMessage: async () => undefined,
         });
 
         session.sock = sock;
-        sock.ev.on('creds.update', saveCreds);
+
+        // Serialize creds.json writes to prevent race-condition file corruption
+        sock.ev.on('creds.update', () => {
+            session.credsWriteChain = session.credsWriteChain
+                .then(() => saveCreds())
+                .then(() => {
+                    if (session.connectionStatus === 'connected') {
+                        backupCredsFile(session);
+                    }
+                })
+                .catch((err) => {
+                    console.error(`[Nagah WhatsApp][${session.id}] Error saving creds:`, err?.message || err);
+                });
+        });
 
         sock.ev.on('connection.update', async (update) => {
             // Guard against stale sockets if session was restarted or deleted
@@ -269,6 +334,9 @@ async function initSession(rawId, forceNew = false) {
 
             if (connection === 'open') {
                 session.reconnectAttempts = 0;
+                session.consecutiveBadAuth = 0;
+                session.lastDisconnectCode = null;
+                session.lastDisconnectReason = null;
                 session.connectionStatus = 'connected';
                 session.currentQr = null;
                 session.currentPairingCode = null;
@@ -277,23 +345,30 @@ async function initSession(rawId, forceNew = false) {
                 session.connectedPhone = extractCleanPhone(rawUserId) || session.connectedPhone || 'Unknown';
                 session.connectedName = sock.user?.name || session.connectedName || 'Nagah Racing';
 
+                // Persist a clean backup snapshot of working credentials
+                backupCredsFile(session);
+
                 console.log(`[Nagah WhatsApp][${session.id}] Connected as ${session.connectedName} (+${session.connectedPhone})`);
             }
 
             if (connection === 'close') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const errorMsg = lastDisconnect?.error?.message || 'Connection lost';
-                const fatalAuthCodes = [
-                    DisconnectReason.loggedOut,
-                    DisconnectReason.badSession,
-                    DisconnectReason.forbidden,
-                    DisconnectReason.multideviceMismatch,
-                    401,
-                    403,
-                ];
-                const isFatalAuth = fatalAuthCodes.includes(statusCode);
+                session.lastDisconnectCode = statusCode || null;
+                session.lastDisconnectReason = errorMsg;
 
-                // On 405 (WA Web protocol version bump), invalidate cached version immediately without deleting auth
+                const isExplicitLoggedOut = (
+                    statusCode === DisconnectReason.loggedOut ||
+                    statusCode === 401 ||
+                    statusCode === DisconnectReason.multideviceMismatch
+                );
+                const isAuthRejected = (
+                    statusCode === DisconnectReason.badSession ||
+                    statusCode === DisconnectReason.forbidden ||
+                    statusCode === 403
+                );
+
+                // On 405 (WA Web protocol version bump), invalidate cached version immediately WITHOUT deleting auth
                 if (statusCode === 405) {
                     cachedWaVersion = null;
                     cachedWaVersionAt = 0;
@@ -306,44 +381,65 @@ async function initSession(rawId, forceNew = false) {
                     return;
                 }
 
-                if (isFatalAuth) {
-                    console.log(`[Nagah WhatsApp][${session.id}] Session invalidated (Code ${statusCode}). Clearing auth and generating fresh QR...`);
+                // ONLY wipe auth_info when WhatsApp explicitly reports loggedOut (401) or repeated badSession/forbidden (3x)
+                if (isExplicitLoggedOut) {
+                    console.log(`[Nagah WhatsApp][${session.id}] Explicitly logged out by WhatsApp (Code ${statusCode}). Clearing auth for fresh QR...`);
                     session.connectionStatus = 'initializing';
                     session.connectedPhone = null;
                     session.connectedName = null;
                     session.currentQr = null;
                     session.currentPairingCode = null;
                     session.reconnectAttempts = 0;
+                    session.consecutiveBadAuth = 0;
                     clearAuthFiles(session);
 
                     session.isInitializing = false;
-                    session.reconnectTimer = setTimeout(() => initSession(session.id, true), 1200);
-                } else {
-                    session.reconnectAttempts++;
+                    session.reconnectTimer = setTimeout(() => initSession(session.id, true), 1500);
+                    return;
+                }
 
-                    // Prevent infinite stuck "reconnecting" spinner: after 6 failed attempts, reset to fresh QR
-                    if (session.reconnectAttempts >= 6) {
-                        console.log(`[Nagah WhatsApp][${session.id}] Reached ${session.reconnectAttempts} failed reconnect attempts. Resetting session for fresh QR...`);
+                if (isAuthRejected) {
+                    session.consecutiveBadAuth++;
+                    if (session.consecutiveBadAuth >= 3) {
+                        console.log(`[Nagah WhatsApp][${session.id}] Auth rejected ${session.consecutiveBadAuth} times (Code ${statusCode}). Clearing auth for fresh QR...`);
                         session.connectionStatus = 'initializing';
                         session.connectedPhone = null;
                         session.connectedName = null;
                         session.currentQr = null;
                         session.currentPairingCode = null;
                         session.reconnectAttempts = 0;
+                        session.consecutiveBadAuth = 0;
                         clearAuthFiles(session);
 
                         session.isInitializing = false;
                         session.reconnectTimer = setTimeout(() => initSession(session.id, true), 1500);
                         return;
                     }
-
-                    session.connectionStatus = 'reconnecting';
-                    console.log(`[Nagah WhatsApp][${session.id}] Reconnecting attempt #${session.reconnectAttempts}...`);
-
-                    session.isInitializing = false;
-                    const delayMs = statusCode === DisconnectReason.restartRequired ? 1000 : 3500;
-                    session.reconnectTimer = setTimeout(() => initSession(session.id, false), delayMs);
+                } else {
+                    session.consecutiveBadAuth = 0;
                 }
+
+                // For ALL transient / network / server / restart disconnects:
+                // NEVER delete creds.json — keep reconnecting gracefully with capped exponential backoff!
+                session.reconnectAttempts++;
+                session.connectionStatus = checkExistingCreds(session) ? 'reconnecting' : 'initializing';
+
+                let delayMs;
+                if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+                    delayMs = 1000;
+                } else if (statusCode === 405) {
+                    delayMs = 2000;
+                } else if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
+                    // Back off longer on connectionReplaced to avoid socket conflict spirals
+                    delayMs = 15000;
+                } else {
+                    // Smooth capped exponential backoff: 3s -> 4.8s -> 7.7s -> 12.3s -> 20s -> 32s -> max 60s
+                    delayMs = Math.min(60000, Math.round(3000 * Math.pow(1.6, Math.min(session.reconnectAttempts - 1, 7))));
+                }
+
+                console.log(`[Nagah WhatsApp][${session.id}] Preserving saved auth. Reconnecting attempt #${session.reconnectAttempts} in ${Math.round(delayMs / 1000)}s...`);
+                session.isInitializing = false;
+                session.reconnectTimer = setTimeout(() => initSession(session.id, false), delayMs);
             }
         });
     } catch (err) {
@@ -630,6 +726,21 @@ function bootSavedSessions() {
         console.error('[Nagah WhatsApp] Error scanning saved sessions:', e.message);
     }
 }
+
+// Silent dead-socket watchdog: detects half-open WebSockets every 60s and reconnects WITHOUT clearing auth
+setInterval(() => {
+    for (const session of sessions.values()) {
+        if (session.connectionStatus === 'connected' && session.sock) {
+            const ws = session.sock.ws;
+            const isDead = ws && (ws.isClosed || ws.readyState === 2 || ws.readyState === 3);
+            if (isDead && !session.isInitializing) {
+                console.log(`[Nagah WhatsApp][${session.id}] Watchdog detected dead socket. Reconnecting seamlessly...`);
+                session.connectionStatus = 'reconnecting';
+                initSession(session.id, false);
+            }
+        }
+    }
+}, 60000);
 
 // Start Express HTTP Server
 app.listen(PORT, '127.0.0.1', () => {
