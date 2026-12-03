@@ -47,6 +47,7 @@ class LocationUpdated implements ShouldBroadcastNow
                 'round_status' => $resolvedSession->round_status,
                 'reanchor_start' => (bool)$reanchorStart,
                 'min_valid_log_id' => $minValidLogId !== null ? (int)$minValidLogId : null,
+                'logs_count' => isset($resolvedSession->logs_count) ? (int)$resolvedSession->logs_count : null,
                 'worker_online_status' => ($resolvedSession->relationLoaded('worker') && $resolvedSession->worker)
                     ? ($resolvedSession->worker->online_status ?? ($resolvedSession->worker->is_online ? 'online' : 'offline'))
                     : null,

@@ -99,7 +99,7 @@ class TrackingController extends Controller
             Cache::put($cacheDistKey, 0.0, 86400);
             Cache::put('session_route_dist_' . $sessionId, 0.0, 86400);
             Cache::forget($cacheCoordKey);
-            Cache::forget('session_compact_route_v3_' . $sessionId);
+            Cache::forget('session_compact_route_v4_' . $sessionId);
             $session->logs_count = 0;
             $session->round_distance_km = 0.00;
             $appliedStartReanchor = true;
@@ -311,7 +311,7 @@ class TrackingController extends Controller
                 if ($appliedStartReanchor && isset($createdLogs[0]->id)) {
                     Cache::put('session_min_valid_log_id_' . $sessionId, (int)$createdLogs[0]->id, 86400);
                 }
-                Cache::forget('session_compact_route_v3_' . $sessionId);
+                Cache::forget('session_compact_route_v4_' . $sessionId);
             }
         }
 

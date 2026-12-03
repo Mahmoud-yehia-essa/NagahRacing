@@ -335,7 +335,7 @@ class TrainingSessionController extends Controller
 
         // 2. Fetch lean cleaned/compacted route points (reuses battle-tested RDP & untangling!)
         $isEnded = ($session->round_status === 'end');
-        $cacheKey = "session_compact_route_v3_{$session->id}";
+        $cacheKey = "session_compact_route_v4_{$session->id}";
         $routePoints = null;
 
         if ($isEnded) {
@@ -847,7 +847,7 @@ class TrainingSessionController extends Controller
         
         // Clear cached route and last coordinate
         \Illuminate\Support\Facades\Cache::forget("session_route_{$id}");
-        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v3_{$id}");
+        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$id}");
         \Illuminate\Support\Facades\Cache::forget("session_last_coordinate_{$id}");
         \Illuminate\Support\Facades\Cache::forget("session_last_coord_{$id}");
         \Illuminate\Support\Facades\Cache::forget("session_exact_dist_{$id}");
@@ -1361,7 +1361,7 @@ class TrainingSessionController extends Controller
         }
 
         $isEnded = ($session->round_status === 'end');
-        $cacheKey = "session_compact_route_v3_{$session->id}";
+        $cacheKey = "session_compact_route_v4_{$session->id}";
         $formattedLogs = null;
         $latestLog = null;
 
@@ -1717,7 +1717,8 @@ class TrainingSessionController extends Controller
     }
 
     /**
-     * Iterative Ramer-Douglas-Peucker simplification preserving every turn within $epsilonMeters.
+     * Iterative Ramer-Douglas-Peucker simplification preserving every turn within $epsilonMeters
+     * AND preserving peak-speed & speed-inflection points (> 2.2 km/h) so saved speed analytics are 100% exact.
      */
     private function rdpSimplifyLogs(array $pts, float $epsilonMeters): array
     {
@@ -1729,26 +1730,50 @@ class TrainingSessionController extends Controller
         $keep[0] = true;
         $keep[$n - 1] = true;
 
+        // Always keep the global peak speed point so peak speed & location are 100% exact
+        $peakIdx = 0;
+        $peakSpd = -1.0;
+        for ($i = 0; $i < $n; $i++) {
+            $spd = (float)($pts[$i]['speed'] ?? 0.0);
+            if ($spd > $peakSpd) {
+                $peakSpd = $spd;
+                $peakIdx = $i;
+            }
+        }
+        $keep[$peakIdx] = true;
+
         $stack = [[0, $n - 1]];
         while (!empty($stack)) {
             [$start, $end] = array_pop($stack);
-            $maxDist = -1.0;
+            if ($end - $start <= 1) {
+                continue;
+            }
+            $maxScore = -1.0;
             $maxIdx = $start;
 
             $sLat = $pts[$start]['latitude'];
             $sLng = $pts[$start]['longitude'];
             $eLat = $pts[$end]['latitude'];
             $eLng = $pts[$end]['longitude'];
+            $sSpd = (float)($pts[$start]['speed'] ?? 0.0);
+            $eSpd = (float)($pts[$end]['speed'] ?? 0.0);
+            $spanIdx = max(1, $end - $start);
 
             for ($i = $start + 1; $i < $end; $i++) {
-                $d = $this->perpDistToSegMeters($pts[$i]['latitude'], $pts[$i]['longitude'], $sLat, $sLng, $eLat, $eLng);
-                if ($d > $maxDist) {
-                    $maxDist = $d;
+                $dGeom = $this->perpDistToSegMeters($pts[$i]['latitude'], $pts[$i]['longitude'], $sLat, $sLng, $eLat, $eLng);
+                $ratio = ($i - $start) / $spanIdx;
+                $interpSpd = $sSpd + ($eSpd - $sSpd) * $ratio;
+                $spdDiff = abs(((float)($pts[$i]['speed'] ?? 0.0)) - $interpSpd);
+                // Normalize speed inflection (> 2.2 km/h triggers split) onto geometric epsilon scale
+                $spdScore = ($spdDiff > 2.2) ? ($epsilonMeters + ($spdDiff - 2.2) * 0.35) : 0.0;
+                $score = max($dGeom, $spdScore);
+                if ($score > $maxScore) {
+                    $maxScore = $score;
                     $maxIdx = $i;
                 }
             }
 
-            if ($maxDist > $epsilonMeters && $maxIdx > $start && $maxIdx < $end) {
+            if ($maxScore > $epsilonMeters && $maxIdx > $start && $maxIdx < $end) {
                 $keep[$maxIdx] = true;
                 $stack[] = [$start, $maxIdx];
                 $stack[] = [$maxIdx, $end];
@@ -2106,7 +2131,7 @@ class TrainingSessionController extends Controller
             'round_time'        => $finalTime,
             'performance'       => $request->has('performance') ? $request->performance : $session->performance,
         ]);
-        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v3_{$session->id}");
+        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$session->id}");
 
         // Clean up any other dangling active/paused sessions for this worker so no zombie paused session resurfaces
         TrainingSession::where('camel_worker_id', $session->camel_worker_id)
@@ -2443,7 +2468,7 @@ class TrainingSessionController extends Controller
                 $session->logs_count = \App\Models\SessionSpeedLog::where('training_session_id', $session->id)->count();
                 $session->save();
             });
-            \Illuminate\Support\Facades\Cache::forget("session_compact_route_v3_{$session->id}");
+            \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$session->id}");
 
             $insertedModels = \App\Models\SessionSpeedLog::where('training_session_id', $session->id)
                 ->where('id', '>', $prevMaxId)
@@ -2566,14 +2591,56 @@ class TrainingSessionController extends Controller
             $rawLogs = [];
         }
 
+        // Resolve chronological first & last coordinates safely from logs
+        $firstLat = null;
+        $firstLng = null;
+        $lastLat = null;
+        $lastLng = null;
+        $lastTsUnix = null;
+        foreach ($rawLogs as $idx => $log) {
+            if (is_array($log) && isset($log['latitude'], $log['longitude'])) {
+                $lat = (float)$log['latitude'];
+                $lng = (float)$log['longitude'];
+                if ($lat != 0.0 || $lng != 0.0) {
+                    if ($firstLat === null) {
+                        $firstLat = $lat;
+                        $firstLng = $lng;
+                    }
+                    $tsUnix = !empty($log['recorded_at'])
+                        ? $this->parseDateTimeSafe($log['recorded_at'], now())->getTimestamp()
+                        : ($idx + 1);
+                    if ($lastTsUnix === null || $tsUnix >= $lastTsUnix) {
+                        $lastTsUnix = $tsUnix;
+                        $lastLat = $lat;
+                        $lastLng = $lng;
+                    }
+                }
+            }
+        }
+
         // If session already marked ended on server, still merge any trailing unsynced GPS logs & missing summaries
         if ($existingSession && $existingSession->round_status === 'end') {
             $insertRes = $this->prepareAndInsertUniqueSpeedLogs($existingSession, $rawLogs);
             $changed = false;
 
             $incomingDist = $request->filled('round_distance_km') ? (float)$request->round_distance_km : 0.0;
+            $cachedPrevExact = \Illuminate\Support\Facades\Cache::get('session_exact_dist_' . $existingSession->id);
+            $resolvedEndExact = max(
+                $cachedPrevExact !== null ? (float)$cachedPrevExact : 0.0,
+                $incomingDist,
+                (float)($existingSession->round_distance_km ?? 0.0) - 0.006
+            );
+            if ($resolvedEndExact > 0.0) {
+                \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $existingSession->id, round($resolvedEndExact, 4), 86400);
+                \Illuminate\Support\Facades\Cache::put('session_route_dist_' . $existingSession->id, round($resolvedEndExact, 4), 86400);
+            }
             if ($incomingDist > (float)$existingSession->round_distance_km) {
                 $existingSession->round_distance_km = $incomingDist;
+                $changed = true;
+            }
+            if ($insertRes['inserted_count'] > 0 && $lastLat !== null && $lastLng !== null) {
+                $existingSession->latitude = $lastLat;
+                $existingSession->longitude = $lastLng;
                 $changed = true;
             }
             if ($request->filled('round_time') &&
@@ -2599,6 +2666,9 @@ class TrainingSessionController extends Controller
             if ($changed) {
                 $existingSession->save();
             }
+            if ($insertRes['inserted_count'] > 0) {
+                \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$existingSession->id}");
+            }
 
             // Ensure no other orphan active/paused sessions remain open for this worker after offline sync
             TrainingSession::where('camel_worker_id', $request->camel_worker_id)
@@ -2611,6 +2681,19 @@ class TrainingSessionController extends Controller
                 ]);
             if ($changed || $insertRes['inserted_count'] > 0) {
                 try {
+                    if ($insertRes['inserted_count'] > 0) {
+                        $latestAppended = $insertRes['inserted_models']->last();
+                        $existingSession->setAttribute(
+                            'logs_count',
+                            \App\Models\SessionSpeedLog::where('training_session_id', $existingSession->id)->count()
+                        );
+                        broadcast(new \App\Events\LocationUpdated(
+                            $latestAppended,
+                            null,
+                            $existingSession,
+                            $insertRes['inserted_models']->slice(-30)->values()
+                        ));
+                    }
                     broadcast(new \App\Events\TrainingSessionEnded($existingSession));
                 } catch (\Exception $e) {}
             }
@@ -2629,20 +2712,8 @@ class TrainingSessionController extends Controller
             ], 200);
         }
 
-        // Resolve first coordinates safely from logs
-        $firstLat = null;
-        $firstLng = null;
-        foreach ($rawLogs as $log) {
-            if (is_array($log) && isset($log['latitude'], $log['longitude'])) {
-                $lat = (float)$log['latitude'];
-                $lng = (float)$log['longitude'];
-                if ($lat != 0.0 || $lng != 0.0) {
-                    $firstLat = $lat;
-                    $firstLng = $lng;
-                    break;
-                }
-            }
-        }
+        $resolvedEndLat = $lastLat ?? $firstLat ?? ($request->filled('latitude') ? (float)$request->latitude : null);
+        $resolvedEndLng = $lastLng ?? $firstLng ?? ($request->filled('longitude') ? (float)$request->longitude : null);
 
         if ($existingSession) {
             $session = $existingSession;
@@ -2650,11 +2721,11 @@ class TrainingSessionController extends Controller
             if (empty($session->location_name) && $request->filled('location_name')) {
                 $session->location_name = $request->location_name;
             }
-            if (empty($session->latitude) && ($firstLat ?? $request->latitude)) {
-                $session->latitude = $firstLat ?? $request->latitude;
+            if ($resolvedEndLat !== null) {
+                $session->latitude = $resolvedEndLat;
             }
-            if (empty($session->longitude) && ($firstLng ?? $request->longitude)) {
-                $session->longitude = $firstLng ?? $request->longitude;
+            if ($resolvedEndLng !== null) {
+                $session->longitude = $resolvedEndLng;
             }
             $incomingDist = $request->filled('round_distance_km') ? (float)$request->round_distance_km : 0.0;
             $session->round_distance_km = max((float)($session->round_distance_km ?? 0), $incomingDist);
@@ -2693,8 +2764,8 @@ class TrainingSessionController extends Controller
             $sessionData = [
                 'camel_worker_id'   => $request->camel_worker_id,
                 'location_name'     => $request->location_name,
-                'latitude'          => $firstLat ?? $request->latitude,
-                'longitude'         => $firstLng ?? $request->longitude,
+                'latitude'          => $resolvedEndLat ?? $request->latitude,
+                'longitude'         => $resolvedEndLng ?? $request->longitude,
                 'round_status'      => $request->round_status ?? 'end',
                 'speed'             => $syncDistKm < 0.003 ? 0.00 : min(85.0, max(0.0, (float)($request->speed ?? 0.00))),
                 'average_speed'     => $syncDistKm < 0.003 ? 0.00 : min(85.0, max(0.0, (float)($request->average_speed ?? 0.00))),
@@ -2720,8 +2791,18 @@ class TrainingSessionController extends Controller
 
         $session->save();
 
+        // Persist 4-decimal exact distance in cache so detail & Owner queries never lose sub-10m precision
+        $exactOfflineDist = $request->filled('round_distance_km')
+            ? max(0.0, (float)$request->round_distance_km)
+            : (float)($session->round_distance_km ?? 0.0);
+        if ($exactOfflineDist > 0.0) {
+            \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $session->id, round($exactOfflineDist, 4), 86400);
+            \Illuminate\Support\Facades\Cache::put('session_route_dist_' . $session->id, round($exactOfflineDist, 4), 86400);
+        }
+
         // Deduplicated atomic bulk insert of GPS speed logs
         $insertRes = $this->prepareAndInsertUniqueSpeedLogs($session, $rawLogs);
+        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$session->id}");
 
         // If worker is active, update online status/activity
         if ($isWorkerActive) {
@@ -3042,6 +3123,9 @@ class TrainingSessionController extends Controller
                 'unix' => (float)now()->getTimestamp(),
             ], 86400);
         }
+        if ($insertRes['inserted_count'] > 0) {
+            \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$session->id}");
+        }
 
         // Broadcast to Owner Channel & live tracking channel so dashboard & map recover instantaneously
         try {
@@ -3057,6 +3141,10 @@ class TrainingSessionController extends Controller
                     ->reverse()
                     ->values();
             $headingVal = $request->filled('heading') ? (float)$request->heading : null;
+            $session->setAttribute(
+                'logs_count',
+                \App\Models\SessionSpeedLog::where('training_session_id', $session->id)->count()
+            );
             broadcast(new \App\Events\LocationUpdated($latestLog, $headingVal, $session, $recentLogs));
         } catch (\Exception $e) {
             \Illuminate\Support\Facades\Log::warning("WebSocket broadcast in goOnlineSessionApi failed: " . $e->getMessage());
@@ -3430,7 +3518,7 @@ class TrainingSessionController extends Controller
 
         // Clear route cache if exists
         \Illuminate\Support\Facades\Cache::forget("session_route_{$session->id}");
-        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v3_{$session->id}");
+        \Illuminate\Support\Facades\Cache::forget("session_compact_route_v4_{$session->id}");
 
         // Delete the session record
         $session->delete();
