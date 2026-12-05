@@ -1161,8 +1161,8 @@
     <section class="section video-section" id="video">
         <div class="container">
             <div class="section-head">
-                <span class="section-kicker"><i class="bx bx-movie-play"></i> جولة مرئية سريعة</span>
-                <h2>تعرّف على نجاح ريسنج في دقيقة ونصف</h2>
+                <span class="section-kicker"><i class="bx bx-movie-play"></i> جولة مرئية شاملة</span>
+                <h2>تعرّف على تطبيق نجاح ريسنج بالتفصيل</h2>
                 <p>شاهد كيف يجمع التطبيق بين سهولة الاستخدام ودقة التتبع الميداني في المضامير والصحراء.</p>
             </div>
 
@@ -1173,7 +1173,7 @@
                            preload="metadata"
                            playsinline
                            controls>
-                        <source src="{{ asset('landing/intro-video.mp4') }}" type="video/mp4">
+                        <source src="{{ asset('landing/intro-video.mp4') }}?v=2" type="video/mp4">
                         متصفحك لا يدعم تشغيل الفيديو.
                     </video>
 
@@ -1181,7 +1181,7 @@
                         <div class="play-circle">
                             <i class="bx bx-play" style="margin-right: -4px;"></i>
                         </div>
-                        <span class="play-label">اضغط لتشغيل الفيديو التعريفي (1:24)</span>
+                        <span class="play-label">اضغط لتشغيل الفيديو التعريفي (3:10)</span>
                     </div>
                 </div>
             </div>
