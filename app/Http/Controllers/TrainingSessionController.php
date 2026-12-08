@@ -2303,6 +2303,12 @@ class TrainingSessionController extends Controller
                 } elseif ($autoEndReason === 'max_duration') {
                     $notifTitle = "انتهاء جلسة التدريب تلقائياً 🏁";
                     $notifBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً لبلوغ الحد الأقصى لمدة التدريب{$durationText}{$distText}.";
+                } elseif ($autoEndReason === 'worker_logout') {
+                    $notifTitle = "انتهاء جلسة التدريب (تسجيل خروج) 🏁";
+                    $notifBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً بسبب تسجيل الخروج من الحساب{$durationText}{$distText}.";
+                } elseif ($autoEndReason === 'worker_deleted') {
+                    $notifTitle = "انتهاء جلسة التدريب (حذف الحساب) 🏁";
+                    $notifBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً بسبب حذف حساب العامل{$durationText}{$distText}.";
                 } else {
                     $notifTitle = "انتهاء جلسة التدريب 🏁";
                     $notifBody = "أنهى العامل {$workerName} جلسة التدريب الآن الساعة ({$endTimeFormatted}){$durationText}{$distText}.";
@@ -2994,6 +3000,12 @@ class TrainingSessionController extends Controller
                 } elseif ($autoReasonOffline === 'max_duration') {
                     $endTitle = "انتهاء جلسة التدريب تلقائياً 🏁";
                     $endBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً لبلوغ الحد الأقصى لمدة التدريب (المدة: {$duration}، المسافة: {$dist} كم).";
+                } elseif ($autoReasonOffline === 'worker_logout') {
+                    $endTitle = "انتهاء جلسة التدريب (تسجيل خروج) 🏁";
+                    $endBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً بسبب تسجيل الخروج (المدة: {$duration}، المسافة: {$dist} كم).";
+                } elseif ($autoReasonOffline === 'worker_deleted') {
+                    $endTitle = "انتهاء جلسة التدريب (حذف الحساب) 🏁";
+                    $endBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً بسبب حذف الحساب (المدة: {$duration}، المسافة: {$dist} كم).";
                 } else {
                     $endTitle = "انتهاء جلسة التدريب 🏁";
                     $endBody = "أنهى العامل {$workerName} جلسة التدريب الساعة ({$endTimeFormatted}) واستغرقت {$duration} (المسافة: {$dist} كم).";

@@ -1892,6 +1892,18 @@ public function loginApiV2(Request $request)
 
 
         $user = User::findOrFail($id);
+
+        // Close any active training sessions for workers owned by this account & signal their GPS to stop
+        try {
+            $closer = new \App\Services\StaleSessionCloserService();
+            $workers = \App\Models\CamelWorker::where('owner_id', $user->id)->get();
+            foreach ($workers as $worker) {
+                $closer->closeActiveSessionsForWorker($worker, 'account_deleted', true);
+            }
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning("Failed closing worker sessions before deleting user {$user->id}: " . $e->getMessage());
+        }
+
         $img = $user->photo;
 
         // unlink($img );

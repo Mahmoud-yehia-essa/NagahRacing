@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\CamelWorker;
 use App\Models\User;
 use App\Events\WorkerStatusUpdated;
+use App\Services\StaleSessionCloserService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Validator;
@@ -431,6 +432,14 @@ class CamelWorkerController extends Controller
 
         $worker = CamelWorker::findOrFail($request->id);
 
+        // Close any active/paused training sessions BEFORE deleting the worker so the owner's
+        // dashboard/live view updates immediately and the worker's device stops GPS tracking.
+        try {
+            (new StaleSessionCloserService())->closeActiveSessionsForWorker($worker, 'worker_deleted', true);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning("Failed closing active sessions before deleting worker {$worker->id}: " . $e->getMessage());
+        }
+
         if ($worker->photo_path && file_exists(public_path($worker->photo_path))) {
             @unlink(public_path($worker->photo_path));
         }
@@ -626,6 +635,14 @@ class CamelWorkerController extends Controller
             ], 404);
         }
 
+        // Close any active/paused training sessions so the owner never sees a ghost active session after logout
+        $closedSessionsCount = 0;
+        try {
+            $closedSessionsCount = (new StaleSessionCloserService())->closeActiveSessionsForWorker($worker, 'worker_logout', false);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning("Failed closing active sessions on worker logout {$worker->id}: " . $e->getMessage());
+        }
+
         Cache::put("worker_explicit_leave_{$worker->id}", 'offline', 6);
         $worker->online_status = 'offline';
         $worker->is_online = 0;
@@ -638,7 +655,8 @@ class CamelWorkerController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'تم تسجيل خروج العامل بنجاح.'
+            'message' => 'تم تسجيل خروج العامل بنجاح.',
+            'closed_sessions' => $closedSessionsCount,
         ], 200);
     }
 
