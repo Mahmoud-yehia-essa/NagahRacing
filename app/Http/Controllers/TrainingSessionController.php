@@ -1154,6 +1154,12 @@ class TrainingSessionController extends Controller
         // Auto sync worker online statuses (throttled & non-blocking broadcasts)
         CamelWorker::syncOnlineStatuses($ownerId);
 
+        // Throttled safety net (once per 15 min): auto-close abandoned sessions if worker battery died / OS killed app
+        try {
+            (new \App\Services\StaleSessionCloserService())->closeStaleSessions(false);
+        } catch (\Throwable $e) {
+        }
+
         // Get all worker IDs for this owner (count derived without extra COUNT(*) query)
         $workerIds = CamelWorker::where('owner_id', $ownerId)->pluck('id');
         $workersCount = $workerIds->count();
@@ -2040,10 +2046,19 @@ class TrainingSessionController extends Controller
         }
 
         if ($session->round_status === 'end') {
+            \Carbon\Carbon::setLocale('ar');
+            $now = \Carbon\Carbon::now();
+            $session->start_date_time = $session->created_at ? $session->created_at->format('Y-m-d H:i:s') : null;
+            $session->end_date_time = $session->session_ended_at ? $session->session_ended_at->format('Y-m-d H:i:s') : null;
+            $session->started_ago = $session->created_at ? $session->created_at->diffForHumans($now) : null;
+            $session->ended_ago = $session->session_ended_at ? $session->session_ended_at->diffForHumans($now) : 'منتهية';
+
             return response()->json([
-                'success' => false,
-                'message' => 'هذه الجلسة منتهية بالفعل.'
-            ], 422);
+                'success' => true,
+                'already_ended' => true,
+                'message' => 'هذه الجلسة منتهية بالفعل.',
+                'session' => $session,
+            ], 200);
         }
 
         $request->validate([
@@ -2056,6 +2071,9 @@ class TrainingSessionController extends Controller
             'performance'       => 'nullable|numeric|min:0',
             'latitude'          => 'nullable|numeric|between:-90,90',
             'longitude'         => 'nullable|numeric|between:-180,180',
+            'auto_end_reason'   => 'nullable|string|max:50',
+            'ended_by'          => 'nullable|string|max:50',
+            'end_date_time'     => 'nullable|string',
         ], [
             'average_speed.numeric'     => 'متوسط السرعة يجب أن يكون رقماً.',
             'round_distance_km.numeric' => 'المسافة يجب أن تكون رقماً.',
@@ -2119,11 +2137,20 @@ class TrainingSessionController extends Controller
             : $baseDist;
         \Illuminate\Support\Facades\Cache::put('session_exact_dist_' . $id, $finalDist, 86400);
 
+        $autoEndReason = trim((string) $request->input('auto_end_reason', ''));
+        $endedBy = trim((string) $request->input('ended_by', ''));
+        $isOwnerRemoteEnd = ($endedBy === 'owner' || $autoEndReason === 'owner_remote');
+        $resolvedEndedAt = !empty($request->end_date_time)
+            ? $this->parseDateTimeSafe($request->end_date_time, now())
+            : now();
+
         $existingTime = $session->round_time ?? '00:00:00';
         $finalTime = $existingTime;
         if ($request->filled('round_time')) {
             $incomingTime = (string)$request->round_time;
-            if ($this->parseDurationSec($incomingTime) >= $this->parseDurationSec($existingTime)) {
+            // Allow idle auto-end to trim trailing stationary time cleanly; otherwise preserve strictly monotonic max
+            if ($autoEndReason === 'idle' ||
+                $this->parseDurationSec($incomingTime) >= $this->parseDurationSec($existingTime)) {
                 $finalTime = $incomingTime;
             }
         }
@@ -2188,7 +2215,7 @@ class TrainingSessionController extends Controller
         $updatePayload = [
             'round_status'      => 'end',
             'speed'             => 0.00,
-            'session_ended_at'  => now(),
+            'session_ended_at'  => $resolvedEndedAt,
             'summary_text'      => $request->has('summary_text') ? $request->summary_text : $session->summary_text,
             'summary_audio'     => $audioPath,
             'summary_image'     => $imagePath,
@@ -2234,11 +2261,34 @@ class TrainingSessionController extends Controller
             \Illuminate\Support\Facades\Log::warning("WebSocket training session ended broadcast failed: " . $e->getMessage());
         }
 
-        // Send Push Notification and create In-App Notification for Owner upon training completion
-        if ($owner) {
+        // Send Push Notification and create In-App Notification for Owner (or Worker when Owner ended remotely)
+        if ($isOwnerRemoteEnd && $worker) {
+            try {
+                $workerDeviceToken = $worker->token ?? null;
+                if (!empty($workerDeviceToken)) {
+                    $firebaseService = new \App\Services\FirebaseNotificationService();
+                    $firebaseService->sendNotification(
+                        $workerDeviceToken,
+                        'تم إنهاء التدريب من قِبل المالك 🏁',
+                        'قام المالك بإنهاء جلسة التدريب الحالية وإيقاف التتبع.',
+                        (string)$session->id,
+                        'training_ended_by_owner',
+                        0,
+                        [
+                            'round_status'      => 'end',
+                            'auto_end_reason'   => 'owner_remote',
+                            'round_time'        => (string)($session->round_time ?? '00:00:00'),
+                            'round_distance_km' => number_format((float)($session->round_distance_km ?? 0.0), 2, '.', ''),
+                        ]
+                    );
+                }
+            } catch (\Exception $e) {
+                \Illuminate\Support\Facades\Log::warning("Worker notification for remote owner end failed: " . $e->getMessage());
+            }
+        } elseif ($owner) {
             try {
                 \Carbon\Carbon::setLocale('ar');
-                $endTimeFormatted = now()->format('h:i A');
+                $endTimeFormatted = $resolvedEndedAt->format('h:i A');
                 $workerName = $worker ? $worker->full_name : 'العامل';
                 $distText = !empty($session->round_distance_km) && $session->round_distance_km > 0
                     ? " (المسافة: {$session->round_distance_km} كم)"
@@ -2247,8 +2297,16 @@ class TrainingSessionController extends Controller
                     ? " واستغرقت {$session->round_time}"
                     : "";
 
-                $notifTitle = "انتهاء جلسة التدريب 🏁";
-                $notifBody = "أنهى العامل {$workerName} جلسة التدريب الآن الساعة ({$endTimeFormatted}){$durationText}{$distText}.";
+                if ($autoEndReason === 'idle') {
+                    $notifTitle = "انتهاء جلسة التدريب تلقائياً 🏁";
+                    $notifBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً لتوقف الحركة لفترة طويلة{$durationText}{$distText}.";
+                } elseif ($autoEndReason === 'max_duration') {
+                    $notifTitle = "انتهاء جلسة التدريب تلقائياً 🏁";
+                    $notifBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً لبلوغ الحد الأقصى لمدة التدريب{$durationText}{$distText}.";
+                } else {
+                    $notifTitle = "انتهاء جلسة التدريب 🏁";
+                    $notifBody = "أنهى العامل {$workerName} جلسة التدريب الآن الساعة ({$endTimeFormatted}){$durationText}{$distText}.";
+                }
 
                 // Save in-app notification in database
                 \App\Models\NotificationForApp::create([
@@ -2275,7 +2333,15 @@ class TrainingSessionController extends Controller
                         $notifBody,
                         (string)$session->id,
                         'training_ended',
-                        $unreadCount
+                        $unreadCount,
+                        [
+                            'round_status'      => 'end',
+                            'auto_end_reason'   => $autoEndReason,
+                            'round_time'        => (string)($session->round_time ?? '00:00:00'),
+                            'round_distance_km' => number_format((float)($session->round_distance_km ?? 0.0), 2, '.', ''),
+                            'average_speed'     => number_format((float)($session->average_speed ?? 0.0), 2, '.', ''),
+                            'worker_id'         => (string)($session->camel_worker_id ?? ''),
+                        ]
                     );
                     \Illuminate\Support\Facades\Log::info("Training end FCM push result: " . json_encode($pushRes));
                 }
@@ -2452,18 +2518,24 @@ class TrainingSessionController extends Controller
             return $a['_ts'] <=> $b['_ts'];
         });
 
-        $existingLogs = \App\Models\SessionSpeedLog::where('training_session_id', $session->id)
+        $existingLogs = \Illuminate\Support\Facades\DB::table('session_speed_logs')
+            ->where('training_session_id', $session->id)
             ->orderBy('id', 'asc')
             ->get(['id', 'latitude', 'longitude', 'created_at']);
 
-        $prevMaxId = (int)($existingLogs->max('id') ?? 0);
+        $prevMaxId = 0;
         $existingBucketBySec = [];
         foreach ($existingLogs as $ex) {
+            if ((int)$ex->id > $prevMaxId) {
+                $prevMaxId = (int)$ex->id;
+            }
             if (!$ex->created_at) {
                 continue;
             }
-            $exTs = \Carbon\Carbon::parse($ex->created_at)->timestamp;
-            $existingBucketBySec[$exTs][] = [(float)$ex->latitude, (float)$ex->longitude];
+            $exTs = strtotime((string)$ex->created_at);
+            if ($exTs !== false) {
+                $existingBucketBySec[$exTs][] = [(float)$ex->latitude, (float)$ex->longitude];
+            }
         }
 
         $logsToInsert = [];
@@ -2915,8 +2987,17 @@ class TrainingSessionController extends Controller
                 $startTitle = "بدء تدريب جديد 🏃‍♂️";
                 $startBody = "بدأ العامل {$workerName} التدريب الساعة ({$startTimeFormatted}){$locText}.";
 
-                $endTitle = "انتهاء جلسة التدريب 🏁";
-                $endBody = "أنهى العامل {$workerName} جلسة التدريب الساعة ({$endTimeFormatted}) واستغرقت {$duration} (المسافة: {$dist} كم).";
+                $autoReasonOffline = trim((string) $request->input('auto_end_reason', ''));
+                if ($autoReasonOffline === 'idle') {
+                    $endTitle = "انتهاء جلسة التدريب تلقائياً 🏁";
+                    $endBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً لتوقف الحركة لفترة طويلة (المدة: {$duration}، المسافة: {$dist} كم).";
+                } elseif ($autoReasonOffline === 'max_duration') {
+                    $endTitle = "انتهاء جلسة التدريب تلقائياً 🏁";
+                    $endBody = "تم إنهاء جلسة العامل {$workerName} تلقائياً لبلوغ الحد الأقصى لمدة التدريب (المدة: {$duration}، المسافة: {$dist} كم).";
+                } else {
+                    $endTitle = "انتهاء جلسة التدريب 🏁";
+                    $endBody = "أنهى العامل {$workerName} جلسة التدريب الساعة ({$endTimeFormatted}) واستغرقت {$duration} (المسافة: {$dist} كم).";
+                }
 
                 if (!$existingSession) {
                     \App\Models\NotificationForApp::create([
@@ -2962,7 +3043,14 @@ class TrainingSessionController extends Controller
                         $endBody,
                         (string)$session->id,
                         'training_ended',
-                        $unreadCount
+                        $unreadCount,
+                        [
+                            'round_status'      => 'end',
+                            'round_time'        => (string)($session->round_time ?? '00:00:00'),
+                            'round_distance_km' => number_format((float)($session->round_distance_km ?? 0.0), 2, '.', ''),
+                            'average_speed'     => number_format((float)($session->average_speed ?? 0.0), 2, '.', ''),
+                            'worker_id'         => (string)($session->camel_worker_id ?? ''),
+                        ]
                     );
                 }
             } catch (\Exception $e) {
@@ -3294,6 +3382,18 @@ class TrainingSessionController extends Controller
         
         $oldStatus = $session->round_status;
         $newStatus = $request->status;
+
+        // Never allow a delayed/retried working/stop status packet to reopen an already-ended session!
+        if ($oldStatus === 'end' && $newStatus !== 'end') {
+            $session->load('worker');
+            return response()->json([
+                'success' => true,
+                'already_ended' => true,
+                'message' => 'الجلسة منتهية بالفعل، تم تجاهل تغيير الحالة المتأخر.',
+                'round_status' => 'end',
+                'session' => $session,
+            ], 200);
+        }
 
         $updateData = [
             'round_status' => $newStatus,

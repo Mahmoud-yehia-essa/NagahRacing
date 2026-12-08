@@ -90,6 +90,23 @@ class TrackingController extends Controller
 
         // 3. تحديث بيانات الجلسة التدريبية وحساب المسافة والسرعة بدقة عالية
         $session = TrainingSession::find($sessionId);
+        if ($session && $session->round_status === 'end') {
+            $cachedEndDist = Cache::get('session_exact_dist_' . $sessionId);
+            $finalEndDist = $cachedEndDist !== null
+                ? max((float)$cachedEndDist, (float)($session->round_distance_km ?? 0.0))
+                : (float)($session->round_distance_km ?? 0.0);
+            return response()->json([
+                'success' => true,
+                'already_ended' => true,
+                'message' => 'الجلسة منتهية بالفعل، تم تجاهل تحديث الموقع المتأخر.',
+                'data' => null,
+                'current_speed' => '0.00',
+                'average_speed' => number_format((float)($session->average_speed ?? 0.0), 2, '.', ''),
+                'distance' => number_format($finalEndDist, 2, '.', ''),
+                'exact_distance_km' => round($finalEndDist, 4),
+                'round_status' => 'end',
+            ]);
+        }
         $cacheCoordKey = 'session_last_coord_' . $sessionId;
         $cacheDistKey = 'session_exact_dist_' . $sessionId;
 

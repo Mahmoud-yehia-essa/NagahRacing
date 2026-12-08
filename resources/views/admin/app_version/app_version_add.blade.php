@@ -250,6 +250,83 @@
                     </div>
                 </div>
 
+                <hr class="my-4">
+                <h5 class="mb-3 text-warning">
+                    <i class="bx bx-time-five me-1"></i> إعدادات مدة التدريب والإنهاء التلقائي (أونلاين والوضع الصحراوي)
+                </h5>
+                <div class="alert alert-warning border-0 bg-light-warning mb-4">
+                    <i class="bx bx-shield-quarter font-18 me-1"></i>
+                    تُطبَّق هذه الإعدادات تلقائياً داخل جوال العامل (حتى بدون إنترنت في الوضع الصحراوي) وعلى السيرفر لحماية البطارية ومنع بقاء جلسة مفتوحة عند نسيان العامل إيقافها.
+                </div>
+
+                @php
+                    $safetySettings = \App\Models\AppVersion::getTrainingSafetySettings($appVersion);
+                    $defaultMaxHours = round(($safetySettings['max_training_duration_minutes'] ?? 180) / 60, 1);
+                @endphp
+
+                <div class="row g-3 mb-4">
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">أقصى مدة لجلسة التدريب (بالساعات)</label>
+                        <input type="number"
+                               dir="ltr"
+                               step="0.5"
+                               min="0.5"
+                               max="24"
+                               class="form-control @error('max_training_duration_hours') is-invalid @enderror"
+                               name="max_training_duration_hours"
+                               value="{{ old('max_training_duration_hours', $defaultMaxHours) }}">
+                        <small class="text-muted">الافتراضي: 3 ساعات. يُنبَّه العامل قبل انتهاء المدة بـ 15 دقيقة مع خيار التمديد، وإن لم يستجب تُغلق الجلسة تلقائياً.</small>
+                        @error('max_training_duration_hours')
+                            <div class="text-danger">{{ $message }}</div>
+                        @enderror
+                    </div>
+
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">إغلاق الجلسات المقطوعة على السيرفر بعد (بالساعات)</label>
+                        <input type="number"
+                               dir="ltr"
+                               min="2"
+                               max="48"
+                               class="form-control @error('stale_session_timeout_hours') is-invalid @enderror"
+                               name="stale_session_timeout_hours"
+                               value="{{ old('stale_session_timeout_hours', $safetySettings['stale_session_timeout_hours']) }}">
+                        <small class="text-muted">الافتراضي: 6 ساعات (لحالات نفاد بطارية جوال العامل أو إغلاق النظام للتطبيق كلياً).</small>
+                        @error('stale_session_timeout_hours')
+                            <div class="text-danger">{{ $message }}</div>
+                        @enderror
+                    </div>
+
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">تنبيه العامل عند توقف الحركة (بالدقائق)</label>
+                        <input type="number"
+                               dir="ltr"
+                               min="5"
+                               max="120"
+                               class="form-control @error('idle_warning_minutes') is-invalid @enderror"
+                               name="idle_warning_minutes"
+                               value="{{ old('idle_warning_minutes', $safetySettings['idle_warning_minutes']) }}">
+                        <small class="text-muted">الافتراضي: 15 دقيقة سكون دون حركة حقيقية -> يصدر إشعار تذكيري للعامل.</small>
+                        @error('idle_warning_minutes')
+                            <div class="text-danger">{{ $message }}</div>
+                        @enderror
+                    </div>
+
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">الإنهاء التلقائي عند استمرار السكون (بالدقائق)</label>
+                        <input type="number"
+                               dir="ltr"
+                               min="10"
+                               max="240"
+                               class="form-control @error('idle_auto_end_minutes') is-invalid @enderror"
+                               name="idle_auto_end_minutes"
+                               value="{{ old('idle_auto_end_minutes', $safetySettings['idle_auto_end_minutes']) }}">
+                        <small class="text-muted">الافتراضي: 30 دقيقة سكون -> تُغلق الجلسة تلقائياً ويُقص وقت السكون الزائد للحفاظ على دقة المدة ومتوسط السرعة.</small>
+                        @error('idle_auto_end_minutes')
+                            <div class="text-danger">{{ $message }}</div>
+                        @enderror
+                    </div>
+                </div>
+
                 <div class="row">
                     <div class="col-sm-3"></div>
                     <div class="col-sm-9 text-secondary">

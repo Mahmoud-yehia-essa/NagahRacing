@@ -9,11 +9,25 @@ class FirebaseNotificationService
 {
     protected $projectId = 'najahracing-app';
 
-    public function sendNotification($deviceToken, $title, $body, $postId, $status, $getNotificationsByUserCount = 0)
+    public function sendNotification($deviceToken, $title, $body, $postId, $status, $getNotificationsByUserCount = 0, array $extraData = [])
     {
         if (empty($deviceToken)) {
             \Illuminate\Support\Facades\Log::warning("FCM sendNotification skipped: deviceToken is empty.");
             return ['error' => 'Device token is empty'];
+        }
+
+        $dataPayload = [
+            'click_action' => 'FLUTTER_NOTIFICATION_CLICK',
+            'session_id'   => (string)$postId,
+            'title'        => (string)$title,
+            'status'       => (string)$status,
+            'type'         => (string)$status,
+            'body'         => (string)$body,
+        ];
+        foreach ($extraData as $k => $v) {
+            if ($v !== null) {
+                $dataPayload[(string)$k] = (string)$v;
+            }
         }
 
         $message = [
@@ -23,13 +37,7 @@ class FirebaseNotificationService
                     'title' => $title,
                     'body'  => $body,
                 ],
-                'data' => [
-                    'click_action' => 'FLUTTER_NOTIFICATION_CLICK',
-                    'session_id'   => (string)$postId,
-                    'title'        => (string)$title,
-                    'status'       => (string)$status,
-                    'body'         => (string)$body,
-                ],
+                'data' => $dataPayload,
                 'apns' => [
                     'headers' => [
                         'apns-priority' => '10',

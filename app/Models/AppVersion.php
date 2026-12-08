@@ -11,9 +11,13 @@ class AppVersion extends Model
     protected function casts(): array
     {
         return [
-            'stop_owner_registration' => 'boolean',
-            'ios_update_enabled'      => 'boolean',
-            'android_update_enabled'  => 'boolean',
+            'stop_owner_registration'       => 'boolean',
+            'ios_update_enabled'            => 'boolean',
+            'android_update_enabled'        => 'boolean',
+            'max_training_duration_minutes' => 'integer',
+            'idle_warning_minutes'          => 'integer',
+            'idle_auto_end_minutes'         => 'integer',
+            'stale_session_timeout_hours'   => 'integer',
         ];
     }
 
@@ -80,6 +84,54 @@ class AppVersion extends Model
             'whatsapp_contact' => $whatsapp,
             'contact'          => $contactUrl,
             'inactive_message' => $message,
+        ];
+    }
+
+    /**
+     * Returns admin-configurable training duration & idle auto-end limits
+     * with safe defaults (3 hours max training duration, 15m idle warning, 30m idle auto-end, 6h server stale close).
+     */
+    public static function getTrainingSafetySettings(?self $settings = null): array
+    {
+        $maxDurationMin = 180; // 3 hours default
+        $idleWarnMin = 15;
+        $idleAutoEndMin = 30;
+        $staleHours = 6;
+
+        try {
+            $row = $settings ?? self::getSettings();
+            if ($row) {
+                $attrs = $row->getAttributes();
+                if (isset($attrs['max_training_duration_minutes']) && (int) $attrs['max_training_duration_minutes'] > 0) {
+                    $maxDurationMin = max(30, min(1440, (int) $attrs['max_training_duration_minutes']));
+                }
+                if (isset($attrs['idle_warning_minutes']) && (int) $attrs['idle_warning_minutes'] > 0) {
+                    $idleWarnMin = max(5, min(120, (int) $attrs['idle_warning_minutes']));
+                }
+                if (isset($attrs['idle_auto_end_minutes']) && (int) $attrs['idle_auto_end_minutes'] > 0) {
+                    $idleAutoEndMin = max($idleWarnMin + 5, min(240, (int) $attrs['idle_auto_end_minutes']));
+                } elseif ($idleAutoEndMin <= $idleWarnMin) {
+                    $idleAutoEndMin = $idleWarnMin + 15;
+                }
+                if (isset($attrs['stale_session_timeout_hours']) && (int) $attrs['stale_session_timeout_hours'] > 0) {
+                    $staleHours = max(2, min(48, (int) $attrs['stale_session_timeout_hours']));
+                }
+            }
+        } catch (\Throwable $e) {
+            // Fall back to safe defaults
+        }
+
+        // Never let server stale timeout be shorter than max training duration + 1h safety buffer
+        $minStaleHours = max(2, (int) ceil($maxDurationMin / 60) + 1);
+        if ($staleHours < $minStaleHours) {
+            $staleHours = $minStaleHours;
+        }
+
+        return [
+            'max_training_duration_minutes' => $maxDurationMin,
+            'idle_warning_minutes'          => $idleWarnMin,
+            'idle_auto_end_minutes'         => $idleAutoEndMin,
+            'stale_session_timeout_hours'   => $staleHours,
         ];
     }
 }
